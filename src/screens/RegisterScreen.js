@@ -75,6 +75,9 @@ export default function RegisterScreen({ user }) {
   // nueva (reabastecimiento) en vez de crear un registro nuevo.
   const [fusionFoto, setFusionFoto] = useState(null);
   const [fusionManual, setFusionManual] = useState(null);
+  // Modo "este medicamento no tiene FV": muestra los parecidos que tampoco tienen FV.
+  const [sinFvFoto, setSinFvFoto] = useState(false);
+  const [sinFvManual, setSinFvManual] = useState(false);
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const [consultandoCategoria, setConsultandoCategoria] = useState(false);
@@ -865,6 +868,7 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
   const resetForm = () => {
     setStep('capture');
     setFusionFoto(null);
+    setSinFvFoto(false);
     setImageUri(null);
     setImageBase64(null);
     imageBase64Ref.current = null;
@@ -1141,7 +1145,10 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
   const filaCoincide = (m, form) => {
     if (form.presentacion?.trim() && normTxt(form.presentacion) !== normTxt(m.presentacion))
       return false;
-    if (fvCorto(form.vencimiento) && fvCorto(form.vencimiento) !== fvCorto(m.vencimiento))
+    if (
+      fvCorto(form.vencimiento) &&
+      fvCorto(form.vencimiento).slice(0, 7) !== fvCorto(m.vencimiento).slice(0, 7)
+    )
       return false;
     return true;
   };
@@ -1234,6 +1241,45 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
     if (!lista || lista.length === 0) return null;
     const form = esManual ? manualFormData : formData;
     const fusion = esManual ? fusionManual : fusionFoto;
+    const fvForm = fvCorto(form.vencimiento);
+    const sinFv = (esManual ? sinFvManual : sinFvFoto) && !fvForm;
+    const setSinFv = esManual ? setSinFvManual : setSinFvFoto;
+
+    // Aún sin FV: solo una nota gris (y el botón para medicamentos sin FV).
+    if (!fvForm && !sinFv) {
+      return (
+        <View style={styles.avisoGris}>
+          <Text style={styles.avisoGrisTexto}>
+            Hay {lista.length} {lista.length === 1 ? 'registro parecido' : 'registros parecidos'} en
+            el inventario. Escribe el FV para ver si coincide alguno.
+          </Text>
+          <TouchableOpacity onPress={() => setSinFv(true)} style={styles.avisoGrisBoton}>
+            <Text style={styles.avisoGrisBotonTexto}>Este medicamento no tiene FV</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+
+    // Con FV: solo los parecidos con el MISMO mes y año (activos e inactivos).
+    // Sin FV: solo los parecidos que tampoco tienen FV.
+    const candidatos = lista.filter((m) =>
+      sinFv ? !fvCorto(m.vencimiento) : fvCorto(m.vencimiento).slice(0, 7) === fvForm.slice(0, 7)
+    );
+
+    if (candidatos.length === 0) {
+      if (!sinFv) return null;
+      return (
+        <View style={styles.avisoGris}>
+          <Text style={styles.avisoGrisTexto}>
+            No hay registros parecidos sin FV. Para crear uno nuevo escribe su FV.
+          </Text>
+          <TouchableOpacity onPress={() => setSinFv(false)} style={styles.avisoGrisBoton}>
+            <Text style={styles.avisoGrisBotonTexto}>Sí tiene FV</Text>
+          </TouchableOpacity>
+        </View>
+      );
+    }
+
     const vigente = fusionVigente(fusion, form);
     const cantNueva = parseInt(form.cantidad, 10);
     const cantValida = !isNaN(cantNueva) && cantNueva > 0;
@@ -1241,10 +1287,12 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
     return (
       <View style={styles.avisoDuplicado}>
         <Text style={styles.avisoDuplicadoTitulo}>
-          Ya hay {lista.length === 1 ? 'un medicamento parecido' : 'medicamentos parecidos'} en el
-          inventario. Toca el que acaba de llegar para sumarle la cantidad:
+          {sinFv
+            ? 'Parecidos sin FV'
+            : `Parecidos con el mismo mes y año de FV (${fvForm.slice(5, 7)}/${fvForm.slice(0, 4)})`}
+          . Toca el que acaba de llegar para sumarle la cantidad:
         </Text>
-        {lista.map((m) => {
+        {candidatos.map((m) => {
           const habilitada = filaCoincide(m, form);
           const elegida = vigente && fusion?.id === m.id;
           return (
@@ -1271,15 +1319,20 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
           );
         })}
         {vigente ? (
-          <Text style={styles.avisoDuplicadoExplica}>
-            {fusion.activo
-              ? cantValida
-                ? `Se sumará a las ${fusion.cantidad} unidades actuales: ${fusion.cantidad} + ${cantNueva} = ${fusion.cantidad + cantNueva}.`
-                : `Escribe la cantidad que llegó. Se sumará a las ${fusion.cantidad} unidades actuales.`
-              : cantValida
-                ? `Estaba inactivo. Se reactivará con ${cantNueva} unidades.`
-                : 'Estaba inactivo. Escribe la cantidad que llegó: se reactivará con esa cantidad.'}
-          </Text>
+          <>
+            <Text style={styles.avisoDuplicadoExplica}>
+              {fusion.activo
+                ? cantValida
+                  ? `Se sumará a las ${fusion.cantidad} unidades actuales: ${fusion.cantidad} + ${cantNueva} = ${fusion.cantidad + cantNueva}.`
+                  : `Escribe la cantidad que llegó. Se sumará a las ${fusion.cantidad} unidades actuales.`
+                : cantValida
+                  ? `Estaba inactivo. Se reactivará con ${cantNueva} unidades.`
+                  : 'Estaba inactivo. Escribe la cantidad que llegó: se reactivará con esa cantidad.'}
+            </Text>
+            <Text style={styles.avisoDuplicadoPie}>
+              Se conserva la fecha de vencimiento del registro existente ({fvBonito(fusion.vencimiento)}).
+            </Text>
+          </>
         ) : (
           <Text style={styles.avisoDuplicadoPie}>
             Si ninguno es el mismo (otro lote o presentación), sigue y se guardará como nuevo.
@@ -1344,6 +1397,7 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
       ubicacion: '',
     });
     setFusionManual(null);
+    setSinFvManual(false);
     setManualImageUri(null);
     setManualImageBase64(null);
     manualImageBase64Ref.current = null;
@@ -1484,7 +1538,6 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
               </TouchableOpacity>
             </View>
           </View>
-          {renderCoincidencias(coincidenciasFoto, false)}
           <View style={styles.inputGroup}>
             <Text style={styles.label}>Presentación</Text>
             <TextInput
@@ -1524,6 +1577,7 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
               />
             </View>
           </View>
+          {renderCoincidencias(coincidenciasFoto, false)}
           <View style={styles.inputGroup}>
             <Text style={styles.label}>Ubicación</Text>
             <UbicacionPicker
@@ -1762,7 +1816,6 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
                   </TouchableOpacity>
                 </View>
 
-                {renderCoincidencias(coincidenciasManual, true)}
                 <Text style={styles.label}>Presentación</Text>
                 <TextInput
                   style={styles.input}
@@ -1800,6 +1853,7 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
                   value={manualFormData.vencimiento}
                   onChange={(date) => setManualFormData({ ...manualFormData, vencimiento: date })}
                 />
+                {renderCoincidencias(coincidenciasManual, true)}
 
                 <Text style={styles.label}>Ubicación</Text>
                 <UbicacionPicker
@@ -1998,6 +2052,17 @@ const styles = StyleSheet.create({
   avisoDuplicadoFila: { paddingVertical: 6, paddingHorizontal: 6, borderRadius: 6, marginBottom: 2 },
   avisoDuplicadoFilaElegida: { backgroundColor: '#FDE68A', borderWidth: 1, borderColor: '#D97706' },
   avisoDuplicadoExplica: { fontSize: 12, fontWeight: '700', color: '#78350F', marginTop: 6 },
+  avisoGris: {
+    backgroundColor: '#F3F4F6',
+    borderColor: '#D1D5DB',
+    borderWidth: 1,
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 16,
+  },
+  avisoGrisTexto: { fontSize: 12, color: '#6B7280' },
+  avisoGrisBoton: { alignSelf: 'flex-start', marginTop: 6, paddingVertical: 4 },
+  avisoGrisBotonTexto: { fontSize: 12, fontWeight: '700', color: '#7C3AED', textDecorationLine: 'underline' },
   avisoDuplicadoDetalle: { fontSize: 12, fontWeight: '700', color: '#92400E', marginLeft: 12 },
   avisoDuplicadoItem: { fontSize: 12, color: '#78350F', marginBottom: 2 },
   avisoDuplicadoPie: { fontSize: 11, color: '#92400E', marginTop: 4, fontStyle: 'italic' },
