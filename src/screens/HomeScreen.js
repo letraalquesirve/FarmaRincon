@@ -1,5 +1,5 @@
 // src/screens/HomeScreen.js
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import {
   View,
   Text,
@@ -35,7 +35,8 @@ import {
 } from 'lucide-react-native';
 import { getDaysUntilExpiry, formatDate, getExpiryCategory } from '../utils/dateUtils';
 import { useNavigation, useFocusEffect } from '@react-navigation/native';
-import { loadFromVPS, saveToVPS, hasLocalData, getUltimoBackupInfo } from '../services/SyncService';
+import { sincronizarConServidor, getUltimoBackupInfo } from '../services/SyncService';
+import SyncConflictosModal from '../components/SyncConflictosModal';
 import {
   initDatabase,
   checkTablesStatus,
@@ -67,6 +68,10 @@ export default function HomeScreen({ onOpenApiKeyModal, user, onLogout, puedeReg
   const [showUbicacionesModal, setShowUbicacionesModal] = useState(false);
   const [showUsuariosModal, setShowUsuariosModal] = useState(false);
   const [transfiriendo, setTransfiriendo] = useState(false);
+  const [syncMensaje, setSyncMensaje] = useState('');
+  // Choques de la sincronización esperando que el usuario elija
+  const [conflictosSync, setConflictosSync] = useState(null);
+  const resolverConflictosRef = useRef(null);
 
   // Estados para las listas filtradas
   const [porVencerList, setPorVencerList] = useState([]);
@@ -138,25 +143,18 @@ export default function HomeScreen({ onOpenApiKeyModal, user, onLogout, puedeReg
     if (!info) {
       Alert.alert(
         'Base de datos actual',
-        'Todavía no se ha cargado ningún respaldo del servidor en este celular. Estás viendo los datos creados directamente aquí.'
+        'Este celular todavía no se ha sincronizado con el servidor. Estás viendo los datos creados directamente aquí.'
       );
       return;
     }
     const fechaSubida = info.fechaSubida ? formatDate(info.fechaSubida) : 'desconocida';
-    const fechaCargado = info.fechaCargadoLocal ? formatDate(info.fechaCargadoLocal) : 'desconocida';
-    const estadoTexto =
-      info.estado === 'LOCK'
-        ? '🔒 Bloqueada para edición (esta u otra persona la está editando)'
-        : info.estado === 'UNLOCK'
-          ? '🔓 Libre (nadie la está editando ahora mismo)'
-          : 'desconocido';
+    const fechaSync = info.fechaCargadoLocal ? formatDate(info.fechaCargadoLocal) : 'desconocida';
     Alert.alert(
       'Base de datos actual',
-      `Archivo: ${info.filename || 'desconocido'}\n` +
-        `Subido por: ${info.subidoPor || 'desconocido'}\n` +
-        `Fecha del backup: ${fechaSubida}\n` +
-        `Cargado en este celular: ${fechaCargado}\n` +
-        `Estado: ${estadoTexto}`
+      `Última sincronización en este celular: ${fechaSync}${info.tipo ? ` (${info.tipo})` : ''}\n` +
+        `Copia del servidor: ${info.filename || 'ninguna'}\n` +
+        `Subida por: ${info.subidoPor || 'desconocido'}\n` +
+        `Fecha de esa copia: ${fechaSubida}`
     );
   };
 
@@ -237,83 +235,67 @@ export default function HomeScreen({ onOpenApiKeyModal, user, onLogout, puedeReg
     }
   };
 
-  const handleLoadFromServer = async () => {
-    if (syncing) return;
+  // Abre la pantalla de choques y espera a que el usuario elija.
+  // Devuelve { [id]: 'local' | 'remoto' } o null si cancela.
+  const pedirDecisionesConflictos = (conflictos) =>
+    new Promise((resolve) => {
+      resolverConflictosRef.current = resolve;
+      setConflictosSync(conflictos);
+    });
 
-    Alert.alert(
-      'Cargar desde servidor',
-      '¿Estás seguro? Esto reemplazará TODOS los datos locales con la versión del servidor.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Cargar',
-          style: 'destructive',
-          onPress: async () => {
-            setSyncing(true);
-            let ultimoMensaje = '';
-            try {
-              const ok = await loadFromVPS(user?.nombre || 'usuario', (mensaje) => {
-                console.log('📡 Sync:', mensaje);
-                ultimoMensaje = mensaje;
-              });
-              if (ok) {
-                Alert.alert('Éxito', 'Base de datos cargada desde el servidor');
-                await loadData(); // Recargar la UI
-              } else {
-                Alert.alert(
-                  'No se pudo cargar',
-                  `Detalle: ${ultimoMensaje || 'sin información adicional'}`
-                );
-              }
-            } catch (error) {
-              console.error('Error cargando desde servidor:', error);
-              Alert.alert('Error', `No se pudo cargar: ${error.message || ultimoMensaje}`);
-            } finally {
-              setSyncing(false);
-            }
-          },
-        },
-      ]
-    );
+  const terminarConflictos = (decisiones) => {
+    const resolve = resolverConflictosRef.current;
+    resolverConflictosRef.current = null;
+    setConflictosSync(null);
+    resolve?.(decisiones);
   };
 
-  // Guardar BD en el servidor
-  const handleSaveToServer = async () => {
+  // Sincronización con merge (sin bloqueo). subir = false solo baja y une
+  // los cambios del servidor; subir = true además sube lo de este celular.
+  const ejecutarSync = async (subir) => {
     if (syncing) return;
-
-    Alert.alert(
-      'Guardar en servidor',
-      '¿Estás seguro? Esto subirá tus datos locales al servidor, reemplazando la versión remota.',
-      [
-        { text: 'Cancelar', style: 'cancel' },
-        {
-          text: 'Guardar',
-          onPress: async () => {
-            setSyncing(true);
-            let ultimoMensaje = '';
-            try {
-              const ok = await saveToVPS(user?.nombre || 'usuario', (mensaje) => {
-                console.log('📡 Sync:', mensaje);
-                ultimoMensaje = mensaje;
-              });
-              if (ok) {
-                Alert.alert('Éxito', 'Base de datos guardada en el servidor');
-              } else {
-                Alert.alert(
-                  'No se pudo guardar',
-                  `Detalle: ${ultimoMensaje || 'sin información adicional'}`
-                );
-              }
-            } catch (error) {
-              console.error('Error guardando en servidor:', error);
-              Alert.alert('Error', `No se pudo guardar: ${error.message || ultimoMensaje}`);
-            } finally {
-              setSyncing(false);
-            }
-          },
+    setSyncing(true);
+    setSyncMensaje('');
+    try {
+      const r = await sincronizarConServidor({
+        usuario: user?.nombre || 'usuario',
+        subir,
+        onProgress: (mensaje) => {
+          console.log('📡 Sync:', mensaje);
+          setSyncMensaje(mensaje);
         },
-      ]
-    );
+        resolverConflictos: pedirDecisionesConflictos,
+      });
+      if (r.ok) {
+        const partes = [];
+        partes.push(
+          r.recibidos > 0
+            ? `Se recibieron ${r.recibidos} cambio(s) del servidor.`
+            : 'No había cambios nuevos en el servidor.'
+        );
+        if (r.conflictos > 0) partes.push(`Se resolvieron ${r.conflictos} choque(s).`);
+        if (r.catalogo) partes.push('Se actualizó el catálogo de México.');
+        if (subir) {
+          partes.push(
+            r.subido
+              ? 'Tus cambios se subieron al servidor.'
+              : 'No había nada nuevo que subir.'
+          );
+        }
+        Alert.alert(subir ? 'Sincronizado' : 'Cambios bajados', partes.join('\n'));
+        await loadData();
+      } else if (r.cancelado) {
+        Alert.alert('Sincronización cancelada', r.mensaje);
+      } else {
+        Alert.alert('No se pudo sincronizar', r.mensaje || 'sin información adicional');
+      }
+    } catch (error) {
+      console.error('Error sincronizando:', error);
+      Alert.alert('Error', `No se pudo sincronizar: ${error.message}`);
+    } finally {
+      setSyncing(false);
+      setSyncMensaje('');
+    }
   };
 
   // ─────────────────────────────────────────────────────────────
@@ -589,7 +571,7 @@ export default function HomeScreen({ onOpenApiKeyModal, user, onLogout, puedeReg
       <View style={styles.syncButtonsContainer}>
         <TouchableOpacity
           style={[styles.syncButton, styles.syncButtonLoad]}
-          onPress={handleLoadFromServer}
+          onPress={() => ejecutarSync(false)}
           disabled={syncing}
         >
           {syncing ? (
@@ -597,13 +579,13 @@ export default function HomeScreen({ onOpenApiKeyModal, user, onLogout, puedeReg
           ) : (
             <>
               <Download color="white" size={18} />
-              <Text style={styles.syncButtonText}>Cargar BD del Server</Text>
+              <Text style={styles.syncButtonText}>Bajar cambios</Text>
             </>
           )}
         </TouchableOpacity>
         <TouchableOpacity
           style={[styles.syncButton, styles.syncButtonSave]}
-          onPress={handleSaveToServer}
+          onPress={() => ejecutarSync(true)}
           disabled={syncing}
         >
           {syncing ? (
@@ -611,11 +593,12 @@ export default function HomeScreen({ onOpenApiKeyModal, user, onLogout, puedeReg
           ) : (
             <>
               <Upload color="white" size={18} />
-              <Text style={styles.syncButtonText}>Salvar BD y Cerrar</Text>
+              <Text style={styles.syncButtonText}>Sincronizar y subir</Text>
             </>
           )}
         </TouchableOpacity>
       </View>
+      {syncing && !!syncMensaje && <Text style={styles.syncMensaje}>{syncMensaje}</Text>}
 
       <View style={styles.syncButtonsContainer}>
         <TouchableOpacity
@@ -844,6 +827,12 @@ export default function HomeScreen({ onOpenApiKeyModal, user, onLogout, puedeReg
         onClose={() => setShowUsuariosModal(false)}
         user={user}
       />
+
+      <SyncConflictosModal
+        visible={!!conflictosSync}
+        conflictos={conflictosSync}
+        onTerminar={terminarConflictos}
+      />
     </>
   );
 }
@@ -883,6 +872,13 @@ const styles = StyleSheet.create({
   userName: { fontSize: 12, fontWeight: '600', color: 'white' },
 
   // ✅ NUEVOS ESTILOS PARA BOTONES DE SINCRONIZACIÓN
+  syncMensaje: {
+    paddingHorizontal: 16,
+    paddingTop: 8,
+    fontSize: 13,
+    color: '#4B5563',
+    textAlign: 'center',
+  },
   syncButtonsContainer: {
     flexDirection: 'row',
     paddingHorizontal: 16,

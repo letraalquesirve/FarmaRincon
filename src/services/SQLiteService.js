@@ -2,6 +2,13 @@
 import * as SQLite from 'expo-sqlite';
 import * as FileSystem from 'expo-file-system/legacy';
 import { Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import {
+  prepararEsquemaSync,
+  setMeta,
+  marcarTodoSincronizado,
+  contarCambiosLocales,
+} from './syncEsquema';
 
 let db = null;
 
@@ -13,8 +20,40 @@ export const initDatabase = async () => {
 
   db = await SQLite.openDatabaseAsync('farmacia.db');
 
+  await crearTablas(db);
+
+  // Columnas y triggers de la sincronización con merge (id único, versión,
+  // fecha de cambio y borrado marcado). Ver syncEsquema.js.
+  await prepararEsquemaSync(db, { crearTriggers: true });
+  await registrarDeviceId(db);
+
+  console.log('✅ Base de datos SQLite inicializada');
+  return db;
+};
+
+// Id propio de ESTE celular (se guarda fuera de la BD, así no se pierde ni
+// se copia al importar el archivo de otro celular).
+const DEVICE_ID_KEY = 'farmarincon_device_id';
+export const obtenerDeviceId = async () => {
+  let id = await AsyncStorage.getItem(DEVICE_ID_KEY);
+  if (!id) {
+    id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    await AsyncStorage.setItem(DEVICE_ID_KEY, id);
+  }
+  return id;
+};
+
+const registrarDeviceId = async (dbInstance) => {
+  const id = await obtenerDeviceId();
+  await setMeta(dbInstance, 'device_id', id);
+};
+
+// Crea las tablas que falten y agrega las columnas nuevas. Se usa en la BD
+// del celular y también en la copia descargada del servidor (que puede ser
+// de una versión más vieja de la app).
+export const crearTablas = async (dbInstance) => {
   // Crear tablas (estructura completa)
-  await db.execAsync(`
+  await dbInstance.execAsync(`
     -- Tabla de medicamentos
     CREATE TABLE IF NOT EXISTS medicamentos (
       id TEXT PRIMARY KEY,
@@ -165,10 +204,7 @@ export const initDatabase = async () => {
   // esquema (CREATE TABLE IF NOT EXISTS no hace nada si la tabla ya existe,
   // así que sin esto una BD vieja se queda atascada sin las columnas
   // nuevas y truena al intentar usarlas).
-  await ejecutarMigraciones(db);
-
-  console.log('✅ Base de datos SQLite inicializada');
-  return db;
+  await ejecutarMigraciones(dbInstance);
 };
 
 const ensureColumn = async (dbInstance, tabla, columna, definicionSQL) => {
@@ -203,6 +239,19 @@ const ejecutarMigraciones = async (dbInstance) => {
 export const getDb = async () => {
   if (!db) await initDatabase();
   return db;
+};
+
+// ¿Existe la fila (aunque esté borrada)? Para decidir INSERT o UPDATE.
+const existeFila = async (dbInstance, tabla, id) => {
+  const row = await dbInstance.getFirstAsync(`SELECT id FROM ${tabla} WHERE id = ?`, [id]);
+  return !!row;
+};
+
+// Borrado marcado: el registro queda con _deleted = 1 (no desaparece), así
+// el borrado viaja a los demás celulares al sincronizar.
+const borrarMarcado = async (tabla, id) => {
+  const dbInstance = await getDb();
+  await dbInstance.runAsync(`UPDATE ${tabla} SET _deleted = 1 WHERE id = ?`, [id]);
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -272,10 +321,10 @@ const normalizeMedicamento = (row) => {
 
 export const getAllMedicamentos = async (activo = null) => {
   const dbInstance = await getDb();
-  let query = 'SELECT * FROM medicamentos';
+  let query = 'SELECT * FROM medicamentos WHERE _deleted = 0';
   const params = [];
   if (activo !== null) {
-    query += ' WHERE activo = ?';
+    query += ' AND activo = ?';
     params.push(activo ? 1 : 0);
   }
   query += ' ORDER BY nombre';
@@ -293,10 +342,10 @@ export const getAllMedicamentosLiviano = async (activo = null) => {
     fechaRegistro, activo, fechaBaja, userName, userId, ubicacion, fechaEdicion,
     editadoPor, fechaReactivacion, reactivadoPor, updated,
     (imagen IS NOT NULL AND imagen != '') AS tieneImagen
-    FROM medicamentos`;
+    FROM medicamentos WHERE _deleted = 0`;
   const params = [];
   if (activo !== null) {
-    query += ' WHERE activo = ?';
+    query += ' AND activo = ?';
     params.push(activo ? 1 : 0);
   }
   query += ' ORDER BY fechaRegistro DESC';
@@ -306,14 +355,14 @@ export const getAllMedicamentosLiviano = async (activo = null) => {
 
 export const getMedicamentoById = async (id) => {
   const dbInstance = await getDb();
-  const row = await dbInstance.getFirstAsync('SELECT * FROM medicamentos WHERE id = ?', [id]);
+  const row = await dbInstance.getFirstAsync('SELECT * FROM medicamentos WHERE id = ? AND _deleted = 0', [id]);
   return normalizeMedicamento(row);
 };
 
 export const saveMedicamento = async (medicamento, syncStatus = 'synced', pendingOp = null) => {
   const dbInstance = await getDb();
   const now = new Date().toISOString();
-  const exists = await getMedicamentoById(medicamento.id);
+  const exists = await existeFila(dbInstance, 'medicamentos', medicamento.id);
 
   const data = {
     id: medicamento.id,
@@ -409,8 +458,7 @@ export const saveMedicamento = async (medicamento, syncStatus = 'synced', pendin
 };
 
 export const deleteMedicamento = async (id) => {
-  const dbInstance = await getDb();
-  await dbInstance.runAsync('DELETE FROM medicamentos WHERE id = ?', [id]);
+  await borrarMarcado('medicamentos', id);
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -431,20 +479,20 @@ const normalizePedido = (row) => {
 
 export const getAllPedidos = async () => {
   const dbInstance = await getDb();
-  const result = await dbInstance.getAllAsync('SELECT * FROM pedidos ORDER BY fechaPedido DESC');
+  const result = await dbInstance.getAllAsync('SELECT * FROM pedidos WHERE _deleted = 0 ORDER BY fechaPedido DESC');
   return result.map(normalizePedido);
 };
 
 export const getPedidoById = async (id) => {
   const dbInstance = await getDb();
-  const row = await dbInstance.getFirstAsync('SELECT * FROM pedidos WHERE id = ?', [id]);
+  const row = await dbInstance.getFirstAsync('SELECT * FROM pedidos WHERE id = ? AND _deleted = 0', [id]);
   return normalizePedido(row);
 };
 
 export const savePedido = async (pedido, syncStatus = 'synced', pendingOp = null) => {
   const dbInstance = await getDb();
   const now = new Date().toISOString();
-  const exists = await getPedidoById(pedido.id);
+  const exists = await existeFila(dbInstance, 'pedidos', pedido.id);
 
   const medicamentosSolicitados = JSON.stringify(pedido.medicamentosSolicitados || []);
   const entregasRealizadas = JSON.stringify(pedido.entregasRealizadas || []);
@@ -507,8 +555,7 @@ export const savePedido = async (pedido, syncStatus = 'synced', pendingOp = null
 };
 
 export const deletePedido = async (id) => {
-  const dbInstance = await getDb();
-  await dbInstance.runAsync('DELETE FROM pedidos WHERE id = ?', [id]);
+  await borrarMarcado('pedidos', id);
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -516,7 +563,7 @@ export const deletePedido = async (id) => {
 // ─────────────────────────────────────────────────────────────
 export const getAllEntregas = async () => {
   const dbInstance = await getDb();
-  const result = await dbInstance.getAllAsync('SELECT * FROM entregas ORDER BY fechaCreacion DESC');
+  const result = await dbInstance.getAllAsync('SELECT * FROM entregas WHERE _deleted = 0 ORDER BY fechaCreacion DESC');
   return result.map((e) => ({
     ...e,
     items: e.items ? JSON.parse(e.items) : [],
@@ -527,7 +574,7 @@ export const getAllEntregas = async () => {
 
 export const getEntregaById = async (id) => {
   const dbInstance = await getDb();
-  const row = await dbInstance.getFirstAsync('SELECT * FROM entregas WHERE id = ?', [id]);
+  const row = await dbInstance.getFirstAsync('SELECT * FROM entregas WHERE id = ? AND _deleted = 0', [id]);
   if (!row) return row;
   return {
     ...row,
@@ -540,7 +587,7 @@ export const getEntregaById = async (id) => {
 export const saveEntrega = async (entrega, syncStatus = 'synced', pendingOp = null) => {
   const dbInstance = await getDb();
   const now = new Date().toISOString();
-  const exists = await getEntregaById(entrega.id);
+  const exists = await existeFila(dbInstance, 'entregas', entrega.id);
   const items = JSON.stringify(entrega.items || []);
 
   if (exists) {
@@ -596,8 +643,7 @@ export const saveEntrega = async (entrega, syncStatus = 'synced', pendingOp = nu
 };
 
 export const deleteEntrega = async (id) => {
-  const dbInstance = await getDb();
-  await dbInstance.runAsync('DELETE FROM entregas WHERE id = ?', [id]);
+  await borrarMarcado('entregas', id);
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -605,19 +651,19 @@ export const deleteEntrega = async (id) => {
 // ─────────────────────────────────────────────────────────────
 export const getAllUsuarios = async () => {
   const dbInstance = await getDb();
-  return await dbInstance.getAllAsync('SELECT * FROM usuarios ORDER BY nombre');
+  return await dbInstance.getAllAsync('SELECT * FROM usuarios WHERE _deleted = 0 ORDER BY nombre');
 };
 
 export const getUsuarioById = async (id) => {
   const dbInstance = await getDb();
-  return await dbInstance.getFirstAsync('SELECT * FROM usuarios WHERE id = ?', [id]);
+  return await dbInstance.getFirstAsync('SELECT * FROM usuarios WHERE id = ? AND _deleted = 0', [id]);
 };
 
 // Búsqueda case-insensitive por nombre, usada en el login local
 export const getUsuarioByNombre = async (nombre) => {
   const dbInstance = await getDb();
   return await dbInstance.getFirstAsync(
-    'SELECT * FROM usuarios WHERE LOWER(nombre) = LOWER(?)',
+    'SELECT * FROM usuarios WHERE LOWER(nombre) = LOWER(?) AND _deleted = 0',
     [nombre]
   );
 };
@@ -625,7 +671,7 @@ export const getUsuarioByNombre = async (nombre) => {
 export const saveUsuario = async (usuario, syncStatus = 'synced', pendingOp = null) => {
   const dbInstance = await getDb();
   const now = new Date().toISOString();
-  const exists = await getUsuarioById(usuario.id);
+  const exists = await existeFila(dbInstance, 'usuarios', usuario.id);
 
   if (exists) {
     await dbInstance.runAsync(
@@ -660,8 +706,7 @@ export const saveUsuario = async (usuario, syncStatus = 'synced', pendingOp = nu
 };
 
 export const deleteUsuario = async (id) => {
-  const dbInstance = await getDb();
-  await dbInstance.runAsync('DELETE FROM usuarios WHERE id = ?', [id]);
+  await borrarMarcado('usuarios', id);
 };
 
 // ─────────────────────────────────────────────────────────────
@@ -669,7 +714,7 @@ export const deleteUsuario = async (id) => {
 // ─────────────────────────────────────────────────────────────
 export const getAllHistory = async () => {
   const dbInstance = await getDb();
-  return await dbInstance.getAllAsync('SELECT * FROM history ORDER BY fecha DESC');
+  return await dbInstance.getAllAsync('SELECT * FROM history WHERE _deleted = 0 ORDER BY fecha DESC');
 };
 
 export const saveHistory = async (historyItem, syncStatus = 'synced', pendingOp = null) => {
@@ -700,12 +745,11 @@ export const saveHistory = async (historyItem, syncStatus = 'synced', pendingOp 
 // ─────────────────────────────────────────────────────────────
 export const getAllCategorias = async () => {
   const dbInstance = await getDb();
-  return await dbInstance.getAllAsync('SELECT * FROM categorias ORDER BY nombre');
+  return await dbInstance.getAllAsync('SELECT * FROM categorias WHERE _deleted = 0 ORDER BY nombre');
 };
 
 export const deleteCategoria = async (id) => {
-  const dbInstance = await getDb();
-  await dbInstance.runAsync('DELETE FROM categorias WHERE id = ?', [id]);
+  await borrarMarcado('categorias', id);
 };
 
 // Al renombrar una categoría, actualiza en cascada todos los medicamentos
@@ -730,13 +774,13 @@ export const renombrarCategoriaEnTodaLaData = async (nombreViejo, nombreNuevo) =
 // Catálogo de ubicaciones físicas - mismo patrón que categorías
 export const getAllUbicaciones = async () => {
   const dbInstance = await getDb();
-  return await dbInstance.getAllAsync('SELECT * FROM ubicaciones ORDER BY nombre');
+  return await dbInstance.getAllAsync('SELECT * FROM ubicaciones WHERE _deleted = 0 ORDER BY nombre');
 };
 
 export const getUbicacionByNombre = async (nombre) => {
   const dbInstance = await getDb();
   return await dbInstance.getFirstAsync(
-    'SELECT * FROM ubicaciones WHERE LOWER(nombre) = LOWER(?)',
+    'SELECT * FROM ubicaciones WHERE LOWER(nombre) = LOWER(?) AND _deleted = 0',
     [nombre]
   );
 };
@@ -763,14 +807,13 @@ export const saveUbicacion = async (ubicacion, syncStatus = 'synced', pendingOp 
 };
 
 export const deleteUbicacion = async (id) => {
-  const dbInstance = await getDb();
-  await dbInstance.runAsync('DELETE FROM ubicaciones WHERE id = ?', [id]);
+  await borrarMarcado('ubicaciones', id);
 };
 
 export const getCategoriaByNombre = async (nombre) => {
   const dbInstance = await getDb();
   return await dbInstance.getFirstAsync(
-    'SELECT * FROM categorias WHERE LOWER(nombre) = LOWER(?)',
+    'SELECT * FROM categorias WHERE LOWER(nombre) = LOWER(?) AND _deleted = 0',
     [nombre]
   );
 };
@@ -822,6 +865,8 @@ export const reemplazarCatalogoMexico = async (filas) => {
         ]
       );
     }
+    // Fecha de esta importación: al sincronizar gana el catálogo más nuevo
+    await setMeta(dbInstance, 'catalogo_mexico_fecha', now);
   });
   return filas.length;
 };
@@ -923,7 +968,11 @@ export const guardarEquivalenciasCategorias = async (decisiones) => {
   await dbInstance.withTransactionAsync(async () => {
     for (const { categoriaMexico, categoriaPropia } of decisiones) {
       await dbInstance.runAsync(
-        `INSERT OR REPLACE INTO categoria_equivalencias (categoria_mexico, categoria_propia, updated) VALUES (?, ?, ?)`,
+        // Upsert (no INSERT OR REPLACE): así el registro conserva su versión
+        // de sincronización en vez de nacer de nuevo
+        `INSERT INTO categoria_equivalencias (categoria_mexico, categoria_propia, updated) VALUES (?, ?, ?)
+         ON CONFLICT(categoria_mexico) DO UPDATE SET
+           categoria_propia = excluded.categoria_propia, updated = excluded.updated, _deleted = 0`,
         [categoriaMexico, categoriaPropia || null, now]
       );
     }
@@ -952,9 +1001,81 @@ export const checkTablesStatus = async () => {
   const tables = ['medicamentos', 'pedidos', 'entregas', 'usuarios', 'history', 'categorias'];
   const status = {};
   for (const table of tables) {
-    const result = await dbInstance.getFirstAsync(`SELECT COUNT(*) as count FROM ${table}`);
+    const result = await dbInstance.getFirstAsync(
+      `SELECT COUNT(*) as count FROM ${table} WHERE _deleted = 0`
+    );
     status[table] = result?.count || 0;
   }
   console.log('📊 Estado de tablas:', status);
   return status;
+};
+
+// ─────────────────────────────────────────────────────────────
+// COPIAS PARA LA SINCRONIZACIÓN CON MERGE
+// ─────────────────────────────────────────────────────────────
+const SQLITE_DIR = () => `${FileSystem.documentDirectory}SQLite/`;
+const sinEsquemaFile = (uri) => uri.replace(/^file:\/\//, '');
+
+const borrarArchivoDb = async (nombre) => {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    await FileSystem.deleteAsync(`${SQLITE_DIR()}${nombre}${suffix}`, { idempotent: true });
+  }
+};
+
+// Abre (solo para leer y unir) otra copia de la BD: la descargada del
+// servidor o un archivo recibido por Bluetooth/USB. La pone al día con el
+// esquema actual (tablas y columnas que le falten) sin tocar el original.
+export const abrirCopiaParaMerge = async (fileUri, nombre = 'sync_remoto.db') => {
+  await borrarArchivoDb(nombre);
+  await FileSystem.copyAsync({ from: fileUri, to: `${SQLITE_DIR()}${nombre}` });
+  const copia = await SQLite.openDatabaseAsync(nombre);
+  await crearTablas(copia);
+  await prepararEsquemaSync(copia, { crearTriggers: false });
+  return copia;
+};
+
+export const cerrarCopiaParaMerge = async (copia, nombre = 'sync_remoto.db') => {
+  try {
+    await copia?.closeAsync();
+  } catch (e) {
+    console.warn('No se pudo cerrar la copia:', e);
+  }
+  await borrarArchivoDb(nombre);
+};
+
+// Prepara el archivo que se sube al servidor: una copia consistente de la
+// BD de este celular con todos los registros marcados como sincronizados
+// (así quien la descargue no ve "cambios pendientes" ajenos).
+export const crearCopiaParaSubir = async () => {
+  const nombre = 'sync_subida.db';
+  const dbInstance = await getDb();
+  await borrarArchivoDb(nombre);
+  const destino = `${SQLITE_DIR()}${nombre}`;
+  try {
+    // VACUUM INTO hace una copia consistente (incluye lo que esté en el WAL)
+    await dbInstance.execAsync(`VACUUM INTO '${sinEsquemaFile(destino).replace(/'/g, "''")}'`);
+  } catch (e) {
+    console.warn('VACUUM INTO no disponible, se copia el archivo:', e);
+    await dbInstance.execAsync('PRAGMA wal_checkpoint(TRUNCATE);');
+    await FileSystem.copyAsync({ from: `${SQLITE_DIR()}farmacia.db`, to: destino });
+  }
+  const copia = await SQLite.openDatabaseAsync(nombre);
+  try {
+    await marcarTodoSincronizado(copia);
+    await copia.execAsync('PRAGMA wal_checkpoint(TRUNCATE);');
+  } finally {
+    await copia.closeAsync();
+  }
+  return destino;
+};
+
+// Tras una subida exitosa, la BD de este celular queda sin cambios pendientes
+export const marcarLocalSincronizado = async () => {
+  const dbInstance = await getDb();
+  await marcarTodoSincronizado(dbInstance);
+};
+
+export const contarCambiosPendientes = async () => {
+  const dbInstance = await getDb();
+  return await contarCambiosLocales(dbInstance);
 };

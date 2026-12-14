@@ -1,26 +1,47 @@
 // src/services/SyncService.js
 import * as FileSystem from 'expo-file-system/legacy';
 import AsyncStorage from '@react-native-async-storage/async-storage';
-import { exportDatabaseToFile, importDatabaseFromFile, checkTablesStatus } from './SQLiteService';
+import {
+  importDatabaseFromFile,
+  checkTablesStatus,
+  getDb,
+  obtenerDeviceId,
+  abrirCopiaParaMerge,
+  cerrarCopiaParaMerge,
+  crearCopiaParaSubir,
+  marcarLocalSincronizado,
+  contarCambiosPendientes,
+} from './SQLiteService';
+import { planificarMerge, aplicarMerge } from './MergeService';
 
 // Configuración
 const VPS_BASE_URL = 'https://gp.letraalquesirve.org';
 const BASE_FILENAME = 'BDSQLite';
 
 // ─────────────────────────────────────────────────────────────
-// UTILIDADES DE NOMBRES DE ARCHIVO
+// SINCRONIZACIÓN CON MERGE (sin bloqueo)
+//
+// Antes: se bajaba la BD, se bloqueaba (LOCK), se editaba y se subía; nadie
+// más podía subir mientras tanto. Ahora no hay bloqueo: cada celular baja
+// cuando quiere y, al subir, primero UNE (merge) su BD con la última copia
+// del servidor, registro por registro (ver MergeService.js). Si el mismo
+// registro cambió en los dos lados, el usuario elige cuál dejar (con el más
+// reciente ya marcado). Luego sube el resultado como una copia nueva.
+//
+// El servidor no cambia: se sigue usando la colección 'backups' de
+// PocketBase, con estado 'UNLOCK' (ya nunca se pone 'LOCK').
 // ─────────────────────────────────────────────────────────────
 
-// Generar nombre de archivo con formato: ESTADO-BDSQLite-YYYY-MM-DD-HH-MM-USUARIO.sql
-const generarNombreArchivo = (estado, usuario) => {
+// Nombre de archivo: SYNC-BDSQLite-YYYY-MM-DD-HH-MM-USUARIO.sql
+const generarNombreArchivo = (usuario) => {
   const ahora = new Date();
   const año = ahora.getFullYear();
   const mes = String(ahora.getMonth() + 1).padStart(2, '0');
   const dia = String(ahora.getDate()).padStart(2, '0');
   const hora = String(ahora.getHours()).padStart(2, '0');
   const minuto = String(ahora.getMinutes()).padStart(2, '0');
-  const fechaStr = `${año}-${mes}-${dia}-${hora}-${minuto}`;
-  return `${estado}-${BASE_FILENAME}-${fechaStr}-${usuario}.sql`;
+  const limpio = String(usuario || 'usuario').replace(/[^A-Za-z0-9_]/g, '_');
+  return `SYNC-${BASE_FILENAME}-${año}-${mes}-${dia}-${hora}-${minuto}-${limpio}.sql`;
 };
 
 // Parsear nombre de archivo para extraer información
@@ -29,7 +50,7 @@ export const parseNombreArchivo = (filename) => {
   if (parts.length < 7) return null;
 
   return {
-    estado: parts[0], // LOCK o UNLOCK
+    estado: parts[0],
     fecha: `${parts[2]}-${parts[3]}-${parts[4]}-${parts[5]}-${parts[6]}`.replace('.sql', ''),
     usuario: parts[7]?.replace('.sql', '') || 'unknown',
     nombreCompleto: filename,
@@ -40,12 +61,12 @@ export const parseNombreArchivo = (filename) => {
 // OPERACIONES CON EL VPS
 // ─────────────────────────────────────────────────────────────
 
-// Obtener lista de archivos de backup en el VPS
+// Lista de copias en el VPS, la más nueva primero
 const listRemoteBackups = async () => {
-  // Como PocketBase no tiene un endpoint de listado directo,
-  // usamos un endpoint público o una colección dedicada
   try {
-    const response = await fetch(`${VPS_BASE_URL}/api/collections/backups/records?sort=-created`);
+    const response = await fetch(
+      `${VPS_BASE_URL}/api/collections/backups/records?sort=-created&perPage=20`
+    );
     if (!response.ok) return [];
     const data = await response.json();
     return data.items || [];
@@ -55,13 +76,39 @@ const listRemoteBackups = async () => {
   }
 };
 
-// Actualizar campos (sin tocar el archivo) de un registro de backup
-const patchBackupRecord = async (recordId, data) => {
-  const response = await fetch(`${VPS_BASE_URL}/api/collections/backups/records/${recordId}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(data),
+// Subir archivo al VPS (como una copia nueva, nunca bloqueada)
+export const uploadToVPS = async (localUri, usuario) => {
+  const nombreArchivo = generarNombreArchivo(usuario);
+
+  let tamanoBytes = 0;
+  try {
+    const info = await FileSystem.getInfoAsync(localUri);
+    tamanoBytes = info.size || 0;
+  } catch (e) {
+    console.warn('No se pudo calcular el tamaño del archivo:', e);
+  }
+
+  const formData = new FormData();
+  formData.append('file', {
+    uri: localUri,
+    name: nombreArchivo,
+    type: 'application/sql',
   });
+  // Campos reales de la colección 'backups' en PocketBase
+  formData.append('estado', 'UNLOCK');
+  formData.append('tamano_bytes', String(tamanoBytes));
+  formData.append('notas', `Sincronizado por ${usuario} el ${new Date().toISOString()}`);
+  formData.append('usuario', usuario);
+  formData.append('filename', nombreArchivo);
+
+  const response = await fetch(`${VPS_BASE_URL}/api/collections/backups/records`, {
+    method: 'POST',
+    body: formData,
+    headers: {
+      'Content-Type': 'multipart/form-data',
+    },
+  });
+
   if (!response.ok) {
     let detalle = '';
     try {
@@ -72,93 +119,6 @@ const patchBackupRecord = async (recordId, data) => {
     throw new Error(`HTTP ${response.status}: ${detalle}`);
   }
   return await response.json();
-};
-
-// Marca un registro como LOCK (alguien lo está editando ahora)
-const lockBackup = async (recordId, usuario) => {
-  return await patchBackupRecord(recordId, {
-    estado: 'LOCK',
-    usuario, // quién tiene el bloqueo AHORA (no confundir con quién subió el archivo originalmente)
-    notas: `Bloqueado por ${usuario} el ${new Date().toISOString()}`,
-  });
-};
-
-// Cierra un registro viejo (ya no es el más reciente ni está en edición)
-const closeBackup = async (recordId) => {
-  return await patchBackupRecord(recordId, { estado: 'CLOSED' });
-};
-
-// Busca si hay un registro actualmente bloqueado (alguien editando)
-const getActiveLock = async () => {
-  const backups = await listRemoteBackups();
-  return backups.find((b) => b.estado === 'LOCK') || null;
-};
-
-// Subir archivo al VPS
-export const uploadToVPS = async (localUri, usuario) => {
-  try {
-    const nombreArchivo = generarNombreArchivo('UNLOCK', usuario);
-
-    let tamanoBytes = 0;
-    try {
-      const info = await FileSystem.getInfoAsync(localUri);
-      tamanoBytes = info.size || 0;
-    } catch (e) {
-      console.warn('No se pudo calcular el tamaño del archivo:', e);
-    }
-
-    const formData = new FormData();
-    formData.append('file', {
-      uri: localUri,
-      name: nombreArchivo,
-      type: 'application/sql',
-    });
-    // Campos reales de la colección 'backups' en PocketBase
-    formData.append('estado', 'UNLOCK');
-    formData.append('tamano_bytes', String(tamanoBytes));
-    formData.append('notas', `Subido por ${usuario} el ${new Date().toISOString()}`);
-    formData.append('usuario', usuario);
-    formData.append('filename', nombreArchivo);
-
-    const response = await fetch(`${VPS_BASE_URL}/api/collections/backups/records`, {
-      method: 'POST',
-      body: formData,
-      headers: {
-        'Content-Type': 'multipart/form-data',
-      },
-    });
-
-    if (!response.ok) {
-      let detalle = '';
-      try {
-        detalle = await response.text();
-      } catch (e) {
-        // sin cuerpo legible
-      }
-      throw new Error(`HTTP ${response.status}: ${detalle}`);
-    }
-    const result = await response.json();
-    console.log('✅ Backup subido al VPS:', result);
-    // Guardar de qué backup se trata, para poder mostrarlo luego en pantalla
-    try {
-      await AsyncStorage.setItem(
-        'ultimoBackupInfo',
-        JSON.stringify({
-          filename: nombreArchivo,
-          subidoPor: usuario,
-          fechaSubida: new Date().toISOString(),
-          fechaCargadoLocal: new Date().toISOString(),
-          estado: 'UNLOCK',
-        })
-      );
-    } catch (e) {
-      console.warn('No se pudo guardar la info del backup subido:', e);
-    }
-    return true;
-  } catch (error) {
-    console.error('❌ Error subiendo backup al VPS:', error);
-    throw error; // re-lanzar para que saveToVPS pueda mostrar el motivo real
-  }
 };
 
 // Descargar archivo del VPS
@@ -179,9 +139,7 @@ export const downloadFromVPS = async (fileUrl) => {
   }
 };
 
-// Obtener el backup más reciente del VPS. La descarga SIEMPRE está abierta,
-// sin importar si está LOCK (alguien editando) o UNLOCK (libre) — solo se
-// excluyen los cerrados (CLOSED, ya superados por uno más nuevo).
+// La copia más reciente del VPS (las CLOSED ya fueron superadas)
 export const getLatestBackup = async () => {
   const backups = await listRemoteBackups();
   const disponibles = backups.filter(
@@ -193,27 +151,173 @@ export const getLatestBackup = async () => {
   return disponibles[0];
 };
 
+const urlDeBackup = (backup) => `${VPS_BASE_URL}/api/files/backups/${backup.id}/${backup.file}`;
+
+const guardarInfoSync = async (info) => {
+  try {
+    await AsyncStorage.setItem(
+      'ultimoBackupInfo',
+      JSON.stringify({ ...info, fechaCargadoLocal: new Date().toISOString() })
+    );
+    // Del modelo viejo con bloqueo: ya no se usa
+    await AsyncStorage.removeItem('miLockActual');
+  } catch (e) {
+    console.warn('No se pudo guardar la info de la sincronización:', e);
+  }
+};
+
 // ─────────────────────────────────────────────────────────────
-// Sincronización completa
+// Sincronizar
 // ─────────────────────────────────────────────────────────────
 
-// Cargar BD desde el VPS (sobrescribe la local)
+// Baja la última copia del servidor y la une con la BD de este celular.
+// Si subir = true, después sube el resultado (solo si hay algo nuevo que
+// el servidor no tenga).
+//
+// resolverConflictos(conflictos) debe devolver una promesa con
+// { [conflicto.id]: 'local' | 'remoto' }, o null si el usuario cancela
+// (en ese caso no se cambia nada).
+//
+// Devuelve { ok, cancelado, recibidos, conflictos, subido, mensaje }.
+export const sincronizarConServidor = async ({
+  usuario,
+  subir = true,
+  onProgress,
+  resolverConflictos,
+}) => {
+  const resultado = {
+    ok: false,
+    cancelado: false,
+    recibidos: 0,
+    conflictos: 0,
+    subido: false,
+    catalogo: false,
+    mensaje: '',
+  };
+
+  try {
+    const local = await getDb();
+    const deviceId = await obtenerDeviceId();
+
+    // Hasta 3 vueltas: si otro celular sube justo mientras unimos, se
+    // vuelve a unir con su copia antes de subir (nadie pisa a nadie).
+    for (let intento = 0; intento < 3; intento++) {
+      onProgress?.('🔍 Buscando la última copia en el servidor...');
+      const ultima = await getLatestBackup();
+      let plan = null;
+
+      if (ultima) {
+        onProgress?.('📥 Descargando la copia del servidor...');
+        const ruta = await downloadFromVPS(urlDeBackup(ultima));
+        if (!ruta) {
+          resultado.mensaje = 'No se pudo descargar la copia del servidor. Revisa la conexión.';
+          return resultado;
+        }
+
+        onProgress?.('🔀 Comparando con tus datos...');
+        const remoto = await abrirCopiaParaMerge(ruta);
+        try {
+          plan = await planificarMerge(local, remoto);
+
+          let decisiones = {};
+          if (plan.conflictos.length > 0) {
+            onProgress?.(`⚠️ ${plan.conflictos.length} registro(s) cambiaron en los dos lados`);
+            decisiones = resolverConflictos
+              ? await resolverConflictos(plan.conflictos)
+              : Object.fromEntries(plan.conflictos.map((c) => [c.id, c.sugerido]));
+            if (!decisiones) {
+              resultado.cancelado = true;
+              resultado.mensaje = 'Sincronización cancelada. No se cambió nada.';
+              return resultado;
+            }
+          }
+
+          onProgress?.('💾 Uniendo los cambios...');
+          const res = await aplicarMerge(local, remoto, plan, decisiones, deviceId);
+          resultado.recibidos += res.recibidos + res.conflictosRemoto;
+          resultado.conflictos += plan.conflictos.length;
+          resultado.catalogo = resultado.catalogo || res.catalogo;
+        } finally {
+          await cerrarCopiaParaMerge(remoto);
+          await FileSystem.deleteAsync(ruta, { idempotent: true });
+        }
+      }
+
+      const infoBase = {
+        filename: ultima?.file || null,
+        subidoPor: ultima?.usuario || null,
+        fechaSubida: ultima?.created || null,
+        estado: 'SYNC',
+      };
+
+      if (!subir) {
+        await guardarInfoSync({ ...infoBase, tipo: 'bajada' });
+        resultado.ok = true;
+        return resultado;
+      }
+
+      const pendientes = await contarCambiosPendientes();
+      const hayQueSubir = !ultima || !plan || plan.hayQueSubir || pendientes > 0;
+      if (!hayQueSubir) {
+        await guardarInfoSync({ ...infoBase, tipo: 'sin cambios' });
+        resultado.ok = true;
+        return resultado;
+      }
+
+      // ¿Alguien subió mientras uníamos? Entonces unir otra vez con esa copia
+      const ultimaAhora = await getLatestBackup();
+      if ((ultimaAhora?.id || null) !== (ultima?.id || null)) {
+        onProgress?.('🔁 Otro celular acaba de subir cambios, uniendo también esos...');
+        continue;
+      }
+
+      onProgress?.('☁️ Subiendo al servidor...');
+      const copia = await crearCopiaParaSubir();
+      try {
+        const subido = await uploadToVPS(copia, usuario);
+        await marcarLocalSincronizado();
+        resultado.subido = true;
+        await guardarInfoSync({
+          filename: subido?.file || null,
+          subidoPor: usuario,
+          fechaSubida: subido?.created || new Date().toISOString(),
+          estado: 'SYNC',
+          tipo: 'subida',
+        });
+      } finally {
+        await FileSystem.deleteAsync(copia, { idempotent: true });
+      }
+      resultado.ok = true;
+      return resultado;
+    }
+
+    resultado.mensaje =
+      'El servidor recibió varias subidas seguidas mientras sincronizabas. Tus cambios siguen guardados aquí; intenta de nuevo en un momento.';
+    return resultado;
+  } catch (error) {
+    console.error('Error en sincronizarConServidor:', error);
+    resultado.mensaje = `Error: ${error.message}`;
+    return resultado;
+  }
+};
+
+// Primera descarga en un celular nuevo (BD vacía): trae la última copia
+// del servidor tal cual, REEMPLAZANDO la BD local. Ya no bloquea nada.
 export const loadFromVPS = async (usuario, onProgress) => {
   try {
-    onProgress?.('🔍 Buscando último backup en el servidor...');
+    onProgress?.('🔍 Buscando la última copia en el servidor...');
     const latestBackup = await getLatestBackup();
 
     if (!latestBackup) {
-      onProgress?.('⚠️ No hay backups disponibles en el servidor');
+      onProgress?.('⚠️ No hay copias disponibles en el servidor');
       return false;
     }
 
     onProgress?.(`📥 Descargando: ${latestBackup.file}...`);
-    const fileUrl = `${VPS_BASE_URL}/api/files/backups/${latestBackup.id}/${latestBackup.file}`;
-    const localPath = await downloadFromVPS(fileUrl);
+    const localPath = await downloadFromVPS(urlDeBackup(latestBackup));
 
     if (!localPath) {
-      onProgress?.('❌ Error al descargar el backup');
+      onProgress?.('❌ Error al descargar la copia');
       return false;
     }
 
@@ -221,56 +325,14 @@ export const loadFromVPS = async (usuario, onProgress) => {
     const imported = await importDatabaseFromFile(localPath);
 
     if (imported) {
-      onProgress?.('✅ Base de datos restaurada exitosamente');
-      // Guardar de qué backup se cargó, para poder mostrarlo luego en pantalla
-      try {
-        await AsyncStorage.setItem(
-          'ultimoBackupInfo',
-          JSON.stringify({
-            filename: latestBackup.file,
-            subidoPor: latestBackup.usuario || 'desconocido',
-            fechaSubida: latestBackup.created,
-            fechaCargadoLocal: new Date().toISOString(),
-            estado: latestBackup.estado,
-          })
-        );
-      } catch (e) {
-        console.warn('No se pudo guardar la info del backup cargado:', e);
-      }
-
-      const normalizar = (n) => (n || '').trim().toLowerCase();
-      const yaEsMio = latestBackup.estado === 'LOCK' && normalizar(latestBackup.usuario) === normalizar(usuario);
-
-      if (latestBackup.estado === 'UNLOCK' || yaEsMio) {
-        // Estaba libre, o ya estaba bloqueada por MÍ mismo (ej. reinstalé
-        // la app y perdí el dato local, pero sigo siendo la misma persona)
-        // - la tomo/reafirmo para editar. Solo yo podré subir la próxima
-        // versión hasta que la suba (o hasta que un administrador libere
-        // el bloqueo manualmente en PocketBase).
-        try {
-          await lockBackup(latestBackup.id, usuario);
-          await AsyncStorage.setItem(
-            'miLockActual',
-            JSON.stringify({ recordId: latestBackup.id, fecha: new Date().toISOString() })
-          );
-          onProgress?.('🔒 Base de datos bloqueada para tu edición. Súbela cuando termines.');
-        } catch (lockError) {
-          console.error('No se pudo bloquear la base de datos:', lockError);
-          onProgress?.(
-            '⚠️ Se cargó la base de datos, pero no se pudo bloquear para tu edición. Avisa a los demás para que no editen ahora.'
-          );
-        }
-      } else {
-        // Ya estaba bloqueada por otra persona DISTINTA: esto es solo
-        // lectura, no reclamamos el bloqueo. Limpiar cualquier bloqueo
-        // local viejo de este dispositivo para no confundir un intento
-        // de subida futuro.
-        await AsyncStorage.removeItem('miLockActual');
-        onProgress?.(
-          '👀 Cargado en modo solo lectura: otra persona está editando la base de datos ahora mismo.'
-        );
-      }
-
+      onProgress?.('✅ Base de datos descargada');
+      await guardarInfoSync({
+        filename: latestBackup.file,
+        subidoPor: latestBackup.usuario || 'desconocido',
+        fechaSubida: latestBackup.created,
+        estado: 'SYNC',
+        tipo: 'descarga completa',
+      });
       return true;
     }
 
@@ -283,9 +345,8 @@ export const loadFromVPS = async (usuario, onProgress) => {
   }
 };
 
-// Devuelve la info del último backup del servidor que se cargó en este
-// celular (o null si nunca se ha cargado ninguno), para mostrarla en
-// pantalla y que quien usa la app sepa sobre qué datos está trabajando.
+// Devuelve la info de la última sincronización de este celular (o null si
+// nunca se ha hecho ninguna), para mostrarla en pantalla.
 export const getUltimoBackupInfo = async () => {
   try {
     const raw = await AsyncStorage.getItem('ultimoBackupInfo');
@@ -293,60 +354,6 @@ export const getUltimoBackupInfo = async () => {
   } catch (e) {
     console.warn('No se pudo leer la info del backup cargado:', e);
     return null;
-  }
-};
-
-// Guardar BD en el VPS (solo si es más reciente)
-export const saveToVPS = async (usuario, onProgress) => {
-  try {
-    onProgress?.('🔒 Verificando si hay un bloqueo activo...');
-    const lockActivo = await getActiveLock();
-
-    const normalizar = (n) => (n || '').trim().toLowerCase();
-    const soyYoQuienLoTiene = lockActivo && normalizar(lockActivo.usuario) === normalizar(usuario);
-
-    if (lockActivo && !soyYoQuienLoTiene) {
-      // Hay alguien MÁS (persona distinta) editando ahora mismo
-      const quien = lockActivo.usuario || 'otra persona';
-      onProgress?.(
-        `🔒 No se puede subir: la base de datos está bloqueada por ${quien}, que la está editando ahora mismo. Espera a que termine y suba sus cambios, o pide a un administrador que libere el bloqueo manualmente en PocketBase.`
-      );
-      return false;
-    }
-
-    onProgress?.('📤 Exportando base de datos local...');
-    const exportPath = await exportDatabaseToFile(`temp_${Date.now()}.sql`);
-
-    if (!exportPath) {
-      onProgress?.('❌ Error al exportar la base de datos local');
-      return false;
-    }
-
-    onProgress?.('☁️ Subiendo al servidor...');
-    const uploaded = await uploadToVPS(exportPath, usuario);
-
-    if (uploaded) {
-      // Cerrar el registro que teníamos bloqueado (si había uno) y limpiar
-      // el bloqueo local — la base recién subida queda UNLOCK, libre para
-      // que cualquiera la tome después.
-      if (lockActivo && soyYoQuienLoTiene) {
-        try {
-          await closeBackup(lockActivo.id);
-        } catch (e) {
-          console.warn('No se pudo cerrar el bloqueo anterior:', e);
-        }
-      }
-      await AsyncStorage.removeItem('miLockActual');
-      onProgress?.('✅ Base de datos guardada en el servidor');
-      return true;
-    }
-
-    onProgress?.('❌ Error al subir al servidor');
-    return false;
-  } catch (error) {
-    console.error('Error en saveToVPS:', error);
-    onProgress?.(`❌ Error: ${error.message}`);
-    return false;
   }
 };
 
