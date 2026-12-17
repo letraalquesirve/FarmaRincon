@@ -95,7 +95,7 @@ export const buscarCategoriaEnInventario = async (nombreMedicamento) => {
 // que se está escribiendo: todas las palabras del nombre escrito aparecen en
 // el nombre existente o al revés. Sirve para avisar ANTES de duplicar.
 // Devuelve hasta `limite` coincidencias, las activas primero.
-export const buscarCoincidenciasNombre = async (nombreMedicamento, limite = 5) => {
+export const buscarCoincidenciasNombre = async (nombreMedicamento, limite = 60) => {
   const nombre = (nombreMedicamento || '').trim();
   if (nombre.length < 3) return [];
   try {
@@ -107,11 +107,26 @@ export const buscarCoincidenciasNombre = async (nombreMedicamento, limite = 5) =
     const palabrasEscritas = separar(nombre);
     if (palabrasEscritas.length === 0) return [];
 
+    // Dos palabras se consideran la misma si una contiene a la otra o, siendo
+    // de 5+ letras, difieren por una falta de ortografía pequeña (1 letra; 2 si
+    // tienen 9+). Así "levocarnitna" encuentra a "levocarnitina".
+    const palabrasParecidas = (a, b) => {
+      if (a.includes(b) || b.includes(a)) return true;
+      const corta = Math.min(a.length, b.length);
+      if (corta < 5) return false;
+      const tolerancia = corta >= 9 ? 2 : 1;
+      return levenshteinDistance(a, b) <= tolerancia;
+    };
+
     const coincidencias = todos.filter((med) => {
       const palabrasMed = separar(med.nombre);
       if (palabrasMed.length === 0) return false;
-      const todasEscritasEnMed = palabrasEscritas.every((p) => palabrasMed.some((m) => m.includes(p)));
-      const todasMedEnEscritas = palabrasMed.every((m) => palabrasEscritas.some((p) => p.includes(m)));
+      const todasEscritasEnMed = palabrasEscritas.every((p) =>
+        palabrasMed.some((m) => palabrasParecidas(m, p))
+      );
+      const todasMedEnEscritas = palabrasMed.every((m) =>
+        palabrasEscritas.some((p) => palabrasParecidas(m, p))
+      );
       return todasEscritasEnMed || todasMedEnEscritas;
     });
     coincidencias.sort((a, b) => Number(b.activo !== false) - Number(a.activo !== false));

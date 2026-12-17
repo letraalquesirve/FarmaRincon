@@ -773,7 +773,12 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
     if (fusionM) {
       setIsSaving(true);
       try {
-        await fusionarConExistente(fusionM, parseInt(manualFormData.cantidad, 10), true);
+        await fusionarConExistente(
+          fusionM,
+          parseInt(manualFormData.cantidad, 10),
+          true,
+          manualFormData.ubicacion
+        );
       } catch (error) {
         console.error('Error sumando cantidad:', error);
         Alert.alert('Error', error.message || 'No se pudo sumar la cantidad');
@@ -899,7 +904,7 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
       }
       setIsSaving(true);
       try {
-        await fusionarConExistente(fusionF, cantidadF, false);
+        await fusionarConExistente(fusionF, cantidadF, false, formData.ubicacion);
       } catch (error) {
         console.error('Error sumando cantidad:', error);
         Alert.alert('Error', error.message || 'No se pudo sumar la cantidad');
@@ -1096,7 +1101,7 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
   useEffect(() => {
     let cancelado = false;
     const t = setTimeout(async () => {
-      const r = await buscarCoincidenciasNombre(formData.nombre, 8);
+      const r = await buscarCoincidenciasNombre(formData.nombre);
       if (!cancelado) setCoincidenciasFoto(r);
     }, 400);
     return () => {
@@ -1108,7 +1113,7 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
   useEffect(() => {
     let cancelado = false;
     const t = setTimeout(async () => {
-      const r = await buscarCoincidenciasNombre(manualFormData.nombre, 8);
+      const r = await buscarCoincidenciasNombre(manualFormData.nombre);
       if (!cancelado) setCoincidenciasManual(r);
     }, 400);
     return () => {
@@ -1138,19 +1143,6 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
     if (!c) return 'Sin FV';
     const [a, m, d] = c.split('-');
     return d && m && a ? `${d}/${m}/${a}` : c;
-  };
-
-  // Una fila se puede elegir si no contradice lo que el usuario ya escribió
-  // (presentación o FV). Lo que aún está vacío no la descarta.
-  const filaCoincide = (m, form) => {
-    if (form.presentacion?.trim() && normTxt(form.presentacion) !== normTxt(m.presentacion))
-      return false;
-    if (
-      fvCorto(form.vencimiento) &&
-      fvCorto(form.vencimiento).slice(0, 7) !== fvCorto(m.vencimiento).slice(0, 7)
-    )
-      return false;
-    return true;
   };
 
   // La fusión solo vale mientras nombre, presentación y FV del formulario
@@ -1183,12 +1175,13 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
       nombre: m.nombre,
       presentacion: m.presentacion || '',
       vencimiento: fvCorto(m.vencimiento),
+      // Categoría y ubicación: la del registro si tiene valor; si no, la ya escrita.
       categoria: m.categoria || prev.categoria,
       ubicacion: m.ubicacion || prev.ubicacion,
     }));
   };
 
-  const fusionarConExistente = async (fusion, cantidadNueva, esManual) => {
+  const fusionarConExistente = async (fusion, cantidadNueva, esManual, ubicacionForm = '') => {
     const actual = await medicamentoGetOne(fusion.id);
     if (!actual) throw new Error('El medicamento elegido ya no existe');
     const inactivo = actual.activo === false;
@@ -1196,6 +1189,11 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
     const total = inactivo ? cantidadNueva : anterior + cantidadNueva;
     const ahora = new Date().toISOString();
     const usuario = getUserName();
+    // Si el registro no tenía ubicación y en la entrada se puso una, se guarda.
+    const extraUbicacion =
+      !(actual.ubicacion || '').trim() && (ubicacionForm || '').trim()
+        ? { ubicacion: ubicacionForm.trim() }
+        : {};
 
     await medicamentoUpdate(
       fusion.id,
@@ -1206,8 +1204,9 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
             fechaBaja: null,
             fechaReactivacion: ahora,
             reactivadoPor: usuario,
+            ...extraUbicacion,
           }
-        : { cantidad: total, fechaEdicion: ahora, editadoPor: usuario }
+        : { cantidad: total, fechaEdicion: ahora, editadoPor: usuario, ...extraUbicacion }
     );
     await registrarHistory(
       fusion.id,
@@ -1293,18 +1292,16 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
           . Toca el que acaba de llegar para sumarle la cantidad:
         </Text>
         {candidatos.map((m) => {
-          const habilitada = filaCoincide(m, form);
           const elegida = vigente && fusion?.id === m.id;
+          // Etiquetas informativas: la fila SIEMPRE se puede elegir.
+          const presDistinta =
+            !!form.presentacion?.trim() && normTxt(form.presentacion) !== normTxt(m.presentacion);
+          const nombreDistinto = normTxt(form.nombre) !== normTxt(m.nombre);
           return (
             <TouchableOpacity
               key={m.id}
-              disabled={!habilitada}
               onPress={() => alternarFusion(m, esManual)}
-              style={[
-                styles.avisoDuplicadoFila,
-                elegida && styles.avisoDuplicadoFilaElegida,
-                !habilitada && { opacity: 0.4 },
-              ]}
+              style={[styles.avisoDuplicadoFila, elegida && styles.avisoDuplicadoFilaElegida]}
             >
               <Text style={styles.avisoDuplicadoItem}>
                 {elegida ? '✔ ' : '• '}
@@ -1315,6 +1312,16 @@ Responde ÚNICAMENTE con el JSON, sin texto adicional ni marcas de markdown.`;
                 FV: {fvBonito(m.vencimiento)} · {m.cantidad ?? 0} u.
                 {m.activo === false ? ' · INACTIVO' : ''}
               </Text>
+              {!elegida && (presDistinta || nombreDistinto) && (
+                <Text style={styles.avisoDuplicadoEtiqueta}>
+                  {nombreDistinto && presDistinta
+                    ? 'Nombre y presentación distintos a lo escrito'
+                    : nombreDistinto
+                      ? 'Nombre distinto al escrito'
+                      : 'Presentación distinta a la escrita'}
+                  : al elegirlo se usan los de este registro
+                </Text>
+              )}
             </TouchableOpacity>
           );
         })}
@@ -2063,6 +2070,7 @@ const styles = StyleSheet.create({
   avisoGrisTexto: { fontSize: 12, color: '#6B7280' },
   avisoGrisBoton: { alignSelf: 'flex-start', marginTop: 6, paddingVertical: 4 },
   avisoGrisBotonTexto: { fontSize: 12, fontWeight: '700', color: '#7C3AED', textDecorationLine: 'underline' },
+  avisoDuplicadoEtiqueta: { fontSize: 11, color: '#B45309', marginLeft: 12, fontStyle: 'italic' },
   avisoDuplicadoDetalle: { fontSize: 12, fontWeight: '700', color: '#92400E', marginLeft: 12 },
   avisoDuplicadoItem: { fontSize: 12, color: '#78350F', marginBottom: 2 },
   avisoDuplicadoPie: { fontSize: 11, color: '#92400E', marginTop: 4, fontStyle: 'italic' },
