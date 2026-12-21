@@ -44,6 +44,7 @@ const ETIQUETAS_CAMPO = {
   items: 'Medicamentos',
   pedidoId: 'Pedido',
   darSeguimiento: 'Dar seguimiento',
+  esMultiple: 'Entrega múltiple',
   ultimaModificacion: 'Última modificación',
   tipo: 'Tipo',
   email: 'Email',
@@ -84,7 +85,7 @@ const mostrarValor = (campo, valor) => {
   if (campo === '_deleted') return Number(valor) === 1 ? '🗑️ BORRADO' : 'Existe';
   if (campo === 'imagen' || campo === 'audio') return valor ? 'Tiene (distinta)' : 'No tiene';
   if (campo === 'activo') return Number(valor) === 1 ? 'Activo' : 'Inactivo';
-  if (['atendido', 'esAuto', 'darSeguimiento'].includes(campo))
+  if (['atendido', 'esAuto', 'darSeguimiento', 'esMultiple'].includes(campo))
     return Number(valor) === 1 ? 'Sí' : 'No';
   if (['medicamentosSolicitados', 'entregasRealizadas', 'items'].includes(campo)) {
     return resumirLista(valor);

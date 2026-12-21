@@ -111,6 +111,7 @@ export const crearTablas = async (dbInstance) => {
       notas TEXT,
       darSeguimiento INTEGER DEFAULT 0,
       esAuto INTEGER DEFAULT 0,
+      esMultiple INTEGER DEFAULT 0,
       ultimaModificacion TEXT,
       updated TEXT,
       _syncStatus TEXT DEFAULT 'synced',
@@ -233,6 +234,7 @@ const ejecutarMigraciones = async (dbInstance) => {
   // entregas: seguimiento diario de mensajero
   await ensureColumn(dbInstance, 'entregas', 'darSeguimiento', 'INTEGER DEFAULT 0');
   await ensureColumn(dbInstance, 'entregas', 'esAuto', 'INTEGER DEFAULT 0');
+  await ensureColumn(dbInstance, 'entregas', 'esMultiple', 'INTEGER DEFAULT 0');
   await ensureColumn(dbInstance, 'pedidos', 'esAuto', 'INTEGER DEFAULT 0');
 };
 
@@ -569,6 +571,7 @@ export const getAllEntregas = async () => {
     items: e.items ? JSON.parse(e.items) : [],
     darSeguimiento: e.darSeguimiento === 1 || e.darSeguimiento === true,
     esAuto: e.esAuto === 1 || e.esAuto === true,
+    esMultiple: e.esMultiple === 1 || e.esMultiple === true,
   }));
 };
 
@@ -581,6 +584,7 @@ export const getEntregaById = async (id) => {
     items: row.items ? JSON.parse(row.items) : [],
     darSeguimiento: row.darSeguimiento === 1 || row.darSeguimiento === true,
     esAuto: row.esAuto === 1 || row.esAuto === true,
+    esMultiple: row.esMultiple === 1 || row.esMultiple === true,
   };
 };
 
@@ -594,7 +598,7 @@ export const saveEntrega = async (entrega, syncStatus = 'synced', pendingOp = nu
     await dbInstance.runAsync(
       `UPDATE entregas SET 
         destino = ?, fechaCreacion = ?, estado = ?, items = ?,
-        creadoPor = ?, pedidoId = ?, notas = ?, darSeguimiento = ?, esAuto = ?,
+        creadoPor = ?, pedidoId = ?, notas = ?, darSeguimiento = ?, esAuto = ?, esMultiple = ?,
         ultimaModificacion = ?,
         updated = ?, _syncStatus = ?, _pendingOp = ?
       WHERE id = ?`,
@@ -608,6 +612,7 @@ export const saveEntrega = async (entrega, syncStatus = 'synced', pendingOp = nu
         entrega.notas || '',
         entrega.darSeguimiento ? 1 : 0,
         entrega.esAuto ? 1 : 0,
+        entrega.esMultiple ? 1 : 0,
         entrega.ultimaModificacion || now,
         now,
         syncStatus,
@@ -619,8 +624,8 @@ export const saveEntrega = async (entrega, syncStatus = 'synced', pendingOp = nu
     await dbInstance.runAsync(
       `INSERT INTO entregas (
         id, destino, fechaCreacion, estado, items, creadoPor, pedidoId,
-        notas, darSeguimiento, esAuto, ultimaModificacion, updated, _syncStatus, _pendingOp
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        notas, darSeguimiento, esAuto, esMultiple, ultimaModificacion, updated, _syncStatus, _pendingOp
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         entrega.id,
         entrega.destino,
@@ -632,6 +637,7 @@ export const saveEntrega = async (entrega, syncStatus = 'synced', pendingOp = nu
         entrega.notas || '',
         entrega.darSeguimiento ? 1 : 0,
         entrega.esAuto ? 1 : 0,
+        entrega.esMultiple ? 1 : 0,
         entrega.ultimaModificacion || now,
         now,
         syncStatus,

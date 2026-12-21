@@ -1,7 +1,7 @@
 // src/components/inventory/EntregaMultipleModal.js
-// Entrega múltiple: reparte la MISMA cantidad X de un medicamento (registro =
-// medicamento + FV) a TODAS las entregas abiertas (las que no están ligadas a
-// un pedido). Se bloquea si el stock no alcanza para todas.
+// Entrega múltiple: reparte un medicamento (registro = medicamento + FV) entre
+// las entregas abiertas marcadas como "Entrega múltiple", con una cantidad
+// DISTINTA para cada una. Se bloquea si el total supera el stock.
 import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
@@ -25,12 +25,15 @@ import {
 } from '../../services/LocalDataService';
 import { formatFV } from '../../utils/dateUtils';
 
+// Abierta y marcada para llenarse con entrega múltiple
+const esMultipleAbierta = (e) => e.estado === 'abierta' && !!e.esMultiple;
+
 export const EntregaMultipleModal = ({ visible, medicamento, userName, onClose, onDone }) => {
   const [cargando, setCargando] = useState(false);
   const [guardando, setGuardando] = useState(false);
   const [abiertas, setAbiertas] = useState([]);
   const [stock, setStock] = useState(0);
-  const [cantidadTexto, setCantidadTexto] = useState('');
+  const [cantidades, setCantidades] = useState({}); // entregaId -> texto
   const [alturaTeclado, setAlturaTeclado] = useState(0);
 
   useEffect(() => {
@@ -51,7 +54,7 @@ export const EntregaMultipleModal = ({ visible, medicamento, userName, onClose, 
       const [todas, fresco] = await Promise.all([entregasList(), medicamentoGetOne(medicamento.id)]);
       setAbiertas(
         todas
-          .filter((e) => e.estado === 'abierta' && !e.pedidoId)
+          .filter(esMultipleAbierta)
           .sort((a, b) => new Date(a.fechaCreacion || 0) - new Date(b.fechaCreacion || 0))
       );
       setStock(Number(fresco?.cantidad) || 0);
@@ -65,23 +68,26 @@ export const EntregaMultipleModal = ({ visible, medicamento, userName, onClose, 
 
   useEffect(() => {
     if (visible) {
-      setCantidadTexto('');
+      setCantidades({});
       cargar();
     }
   }, [visible, cargar]);
 
-  const x = parseInt(cantidadTexto, 10);
-  const xValida = !isNaN(x) && x > 0;
+  const cantidadDe = (id) => {
+    const v = parseInt(cantidades[id], 10);
+    return !isNaN(v) && v > 0 ? v : 0;
+  };
+  const asignaciones = abiertas.map((e) => ({ entrega: e, cantidad: cantidadDe(e.id) })).filter((a) => a.cantidad > 0);
   const n = abiertas.length;
-  const total = xValida ? x * n : 0;
-  const noAlcanza = xValida && total > stock;
-  const puedeConfirmar = xValida && n > 0 && !noAlcanza && !guardando;
+  const total = asignaciones.reduce((acc, a) => acc + a.cantidad, 0);
+  const noAlcanza = total > stock;
+  const puedeConfirmar = total > 0 && !noAlcanza && !guardando;
 
   const confirmar = () => {
     if (!puedeConfirmar) return;
     Alert.alert(
       'Confirmar entrega múltiple',
-      `Se agregarán ${x} uds de "${medicamento?.nombre}" a cada una de las ${n} entregas abiertas (${total} en total) y se descontarán del stock. ¿Continuar?`,
+      `Se repartirán ${total} uds de "${medicamento?.nombre}" entre ${asignaciones.length} ${asignaciones.length === 1 ? 'entrega' : 'entregas'} y se descontarán del stock. ¿Continuar?`,
       [
         { text: 'Cancelar', style: 'cancel' },
         { text: 'Entregar', onPress: aplicar },
@@ -94,17 +100,23 @@ export const EntregaMultipleModal = ({ visible, medicamento, userName, onClose, 
     try {
       // Datos frescos justo antes de aplicar (el stock o las entregas pudieron cambiar).
       const [todas, fresco] = await Promise.all([entregasList(), medicamentoGetOne(medicamento.id)]);
-      const lista = todas.filter((e) => e.estado === 'abierta' && !e.pedidoId);
+      const vigentes = todas.filter(esMultipleAbierta);
       let disponible = Number(fresco?.cantidad) || 0;
-      if (lista.length === 0) throw new Error('Ya no hay entregas abiertas');
-      if (x * lista.length > disponible) {
-        throw new Error(
-          `Stock insuficiente: se necesitan ${x * lista.length} y hay ${disponible} disponibles.`
-        );
+      // Cada entrega elegida debe seguir abierta y marcada
+      const lista = asignaciones.map((a) => ({
+        entrega: vigentes.find((e) => e.id === a.entrega.id),
+        cantidad: a.cantidad,
+      }));
+      if (lista.some((l) => !l.entrega)) {
+        throw new Error('Alguna entrega ya no está abierta. Revisa la lista.');
+      }
+      const totalAplicar = lista.reduce((acc, l) => acc + l.cantidad, 0);
+      if (totalAplicar > disponible) {
+        throw new Error(`Stock insuficiente: se necesitan ${totalAplicar} y hay ${disponible} disponibles.`);
       }
 
       const ahora = new Date().toISOString();
-      for (const entrega of lista) {
+      for (const { entrega, cantidad: x } of lista) {
         const items = [...(entrega.items || [])];
         // El mismo registro (medicamento + FV) se suma; si no estaba, se agrega.
         const idx = items.findIndex((it) => it.medicamentoId === fresco.id);
@@ -138,7 +150,7 @@ export const EntregaMultipleModal = ({ visible, medicamento, userName, onClose, 
 
       Alert.alert(
         'Éxito',
-        `Se entregaron ${x} unidades a cada una de las ${lista.length} entregas abiertas (${x * lista.length} en total). Quedan ${disponible}.`
+        `Se repartieron ${totalAplicar} unidades entre ${lista.length} ${lista.length === 1 ? 'entrega' : 'entregas'}. Quedan ${disponible}.`
       );
       onDone && onDone();
     } catch (error) {
@@ -170,45 +182,46 @@ export const EntregaMultipleModal = ({ visible, medicamento, userName, onClose, 
             </Text>
             <Text style={styles.stock}>Stock disponible: {stock} uds</Text>
 
-            <Text style={styles.label}>Cantidad para CADA entrega abierta</Text>
-            <TextInput
-              style={styles.input}
-              value={cantidadTexto}
-              onChangeText={setCantidadTexto}
-              keyboardType="numeric"
-              placeholder="Ej: 10"
-              placeholderTextColor="#9CA3AF"
-            />
-
             {cargando ? (
               <ActivityIndicator color="#7C3AED" style={{ marginVertical: 20 }} />
             ) : n === 0 ? (
-              <Text style={styles.vacio}>No hay entregas abiertas pendientes.</Text>
+              <Text style={styles.vacio}>
+                No hay entregas abiertas marcadas como "Entrega múltiple". Crea una con ese check, o
+                márcala desde su ficha en Entregas.
+              </Text>
             ) : (
               <>
-                <Text style={styles.label}>Entregas abiertas ({n})</Text>
+                <Text style={styles.label}>Cantidad para cada entrega (deja vacía la que no recibe)</Text>
                 {abiertas.map((e) => (
                   <View key={e.id} style={styles.fila}>
-                    <Text style={styles.filaDestino} numberOfLines={1}>
-                      {e.destino}
-                    </Text>
-                    <Text style={styles.filaMeta}>
-                      {(e.items || []).length} med. · {formatFV(e.fechaCreacion) || ''}
-                    </Text>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.filaDestino} numberOfLines={1}>
+                        {e.destino}
+                      </Text>
+                      <Text style={styles.filaMeta}>{(e.items || []).length} med.</Text>
+                    </View>
+                    <TextInput
+                      style={styles.inputFila}
+                      value={cantidades[e.id] || ''}
+                      onChangeText={(t) => setCantidades((prev) => ({ ...prev, [e.id]: t.replace(/[^0-9]/g, '') }))}
+                      keyboardType="numeric"
+                      placeholder="0"
+                      placeholderTextColor="#9CA3AF"
+                    />
                   </View>
                 ))}
               </>
             )}
 
-            {xValida && n > 0 && (
+            {total > 0 && (
               <View style={[styles.resumen, noAlcanza && styles.resumenError]}>
                 <Text style={[styles.resumenTexto, noAlcanza && { color: '#B91C1C' }]}>
-                  {x} × {n} {n === 1 ? 'entrega' : 'entregas'} = {total} uds
+                  {asignaciones.length} {asignaciones.length === 1 ? 'entrega' : 'entregas'} = {total} uds ·
+                  Disponible: {stock}
                 </Text>
                 {noAlcanza && (
                   <Text style={styles.resumenAviso}>
-                    Stock insuficiente: necesitas {total} y hay {stock}. Baja la cantidad (máximo{' '}
-                    {Math.floor(stock / n)} por entrega).
+                    Stock insuficiente: te pasas por {total - stock}. Baja alguna cantidad.
                   </Text>
                 )}
               </View>
@@ -223,7 +236,7 @@ export const EntregaMultipleModal = ({ visible, medicamento, userName, onClose, 
             {guardando ? (
               <ActivityIndicator color="white" />
             ) : (
-              <Text style={styles.confirmarTexto}>Entregar a todas las abiertas</Text>
+              <Text style={styles.confirmarTexto}>Repartir</Text>
             )}
           </TouchableOpacity>
         </View>
@@ -267,12 +280,25 @@ const styles = StyleSheet.create({
   vacio: { fontSize: 13, color: '#6B7280', marginVertical: 16, textAlign: 'center' },
   fila: {
     flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
     justifyContent: 'space-between',
     paddingVertical: 6,
     borderBottomWidth: 1,
     borderBottomColor: '#F3F4F6',
   },
-  filaDestino: { flex: 1, fontSize: 13, color: '#1F2937' },
+  filaDestino: { fontSize: 13, color: '#1F2937' },
+  inputFila: {
+    width: 80,
+    borderWidth: 1,
+    borderColor: '#D1D5DB',
+    borderRadius: 8,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    fontSize: 15,
+    textAlign: 'center',
+    color: '#111827',
+  },
   filaMeta: { fontSize: 11, color: '#6B7280' },
   resumen: {
     backgroundColor: '#EDE9FE',

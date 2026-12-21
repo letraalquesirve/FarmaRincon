@@ -97,6 +97,7 @@ export default function EntregasScreen({ user }) {
   const [seleccionTemporalMed, setSeleccionTemporalMed] = useState([]);
   const [cantidadesTemp, setCantidadesTemp] = useState({});
   const [procesando, setProcesando] = useState(false);
+  const [paraMultiple, setParaMultiple] = useState(false);
 
   const isLoadingRef = useRef(false);
   const getUserName = () => user?.nombre || 'usuario';
@@ -490,6 +491,50 @@ export default function EntregasScreen({ user }) {
     ]);
   };
 
+  // Cerrar una entrega de "Entrega múltiple" (sin pedido asociado)
+  const cerrarEntregaMultiple = (entrega) => {
+    if (!(entrega.items?.length > 0)) {
+      Alert.alert('No se puede cerrar', 'La entrega no tiene ningún medicamento. Llénala primero con Entrega múltiple.');
+      return;
+    }
+    Alert.alert(
+      'Cerrar entrega',
+      `¿Cerrar la entrega a ${entrega.destino}? Ya no recibirá más medicamentos.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Cerrar',
+          onPress: async () => {
+            try {
+              await entregaUpdate(entrega.id, {
+                estado: 'cerrada',
+                ultimaModificacion: new Date().toISOString(),
+              });
+              await loadData();
+            } catch (error) {
+              console.error('Error cerrando entrega múltiple:', error);
+              Alert.alert('Error', 'No se pudo cerrar la entrega');
+            }
+          },
+        },
+      ]
+    );
+  };
+
+  // Marcar una entrega abierta ya existente para llenarla con Entrega múltiple
+  const marcarComoMultiple = async (entrega) => {
+    try {
+      await entregaUpdate(entrega.id, {
+        esMultiple: true,
+        ultimaModificacion: new Date().toISOString(),
+      });
+      await loadData();
+    } catch (error) {
+      console.error('Error marcando entrega múltiple:', error);
+      Alert.alert('Error', 'No se pudo marcar la entrega');
+    }
+  };
+
   const verificarEntregaExistente = async () => {
     if (!destino.trim()) return null;
     try {
@@ -514,13 +559,15 @@ export default function EntregasScreen({ user }) {
       Alert.alert('Error', 'El destino es obligatorio');
       return;
     }
-    if (medicamentosSeleccionados.length === 0) {
+    if (medicamentosSeleccionados.length === 0 && !paraMultiple) {
       Alert.alert('Error', 'Debes agregar al menos un medicamento');
       return;
     }
     setProcesando(true);
     try {
-      const entregaExistente = await verificarEntregaExistente();
+      // Una entrega para "Entrega múltiple" siempre es nueva y propia: no se
+      // mezcla con las abiertas que ya existen.
+      const entregaExistente = paraMultiple ? null : await verificarEntregaExistente();
       if (entregaExistente) {
         Alert.alert(
           'Entrega existente',
@@ -571,6 +618,7 @@ export default function EntregasScreen({ user }) {
         pedidoId: null,
         items: items,
         estado: 'abierta',
+        esMultiple: paraMultiple,
         creadoPor: getUserName(),
         notas: notas.trim() || '',
         ultimaModificacion: new Date().toISOString(),
@@ -597,7 +645,12 @@ export default function EntregasScreen({ user }) {
       }
 
       resetForm();
-      Alert.alert('Éxito', 'Entrega registrada correctamente');
+      Alert.alert(
+        'Éxito',
+        paraMultiple && medicamentosSeleccionados.length === 0
+          ? 'Entrega creada en blanco. Se llenará con Entrega múltiple desde el inventario.'
+          : 'Entrega registrada correctamente'
+      );
     } catch (error) {
       console.error('Error:', error);
       Alert.alert('Error', error.message || 'No se pudo crear la entrega');
@@ -673,6 +726,7 @@ export default function EntregasScreen({ user }) {
     setMedicamentosSeleccionados([]);
     setSeleccionTemporalMed([]);
     setCantidadesTemp({});
+    setParaMultiple(false);
     setShowFormModal(false);
     setProcesando(false);
     setBusqueda('');
@@ -832,6 +886,11 @@ export default function EntregasScreen({ user }) {
                             <Text style={styles.autoBadgeEntregaText}>AUTO</Text>
                           </View>
                         )}
+                        {entrega.esMultiple && (
+                          <View style={styles.multipleBadge}>
+                            <Text style={styles.autoBadgeEntregaText}>ENTREGA MÚLTIPLE</Text>
+                          </View>
+                        )}
                       </View>
                       {entrega.notas ? (
                         <Text style={styles.entregaNotas} numberOfLines={1}>
@@ -898,11 +957,36 @@ export default function EntregasScreen({ user }) {
                       <View style={styles.vinculadaContainer}>
                         <Text style={styles.vinculadaText}>✓ Vinculada al pedido</Text>
                       </View>
+                    ) : entrega.esMultiple ? (
+                      <View style={styles.abiertaContainer}>
+                        <Text style={styles.abiertaText}>
+                          {isAbierta
+                            ? '🟣 Entrega múltiple abierta - se llena desde el inventario'
+                            : '✓ Cerrada (Entrega múltiple)'}
+                        </Text>
+                        {isAbierta && (
+                          <TouchableOpacity
+                            style={styles.cerrarMultipleButton}
+                            onPress={() => cerrarEntregaMultiple(entrega)}
+                          >
+                            <CheckCircle color="white" size={16} />
+                            <Text style={styles.cerrarMultipleText}>Cerrar entrega</Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
                     ) : (
                       <View style={styles.abiertaContainer}>
                         <Text style={styles.abiertaText}>
                           🟡 Entrega abierta - disponible para vincular
                         </Text>
+                        {isAbierta && (
+                          <TouchableOpacity
+                            style={styles.marcarMultipleButton}
+                            onPress={() => marcarComoMultiple(entrega)}
+                          >
+                            <Text style={styles.marcarMultipleText}>Marcar para Entrega múltiple</Text>
+                          </TouchableOpacity>
+                        )}
                       </View>
                     )}
                     {isUserAdmin && (
@@ -953,6 +1037,21 @@ export default function EntregasScreen({ user }) {
                 value={destino}
                 onChangeText={setDestino}
               />
+
+              <View style={styles.multipleRow}>
+                <View style={{ flex: 1 }}>
+                  <Text style={styles.seguimientoLabel}>Se llenará con Entrega múltiple</Text>
+                  <Text style={styles.seguimientoHint}>
+                    Permite crearla sin medicamentos; se llena luego desde el inventario
+                  </Text>
+                </View>
+                <Switch
+                  value={paraMultiple}
+                  onValueChange={setParaMultiple}
+                  trackColor={{ false: '#D1D5DB', true: '#C4B5FD' }}
+                  thumbColor={paraMultiple ? '#7C3AED' : '#F3F4F6'}
+                />
+              </View>
 
               <Text style={styles.label}>Notas (opcional)</Text>
               <TextInput
@@ -1027,11 +1126,17 @@ export default function EntregasScreen({ user }) {
               <TouchableOpacity
                 style={[
                   styles.procesarButton,
-                  (medicamentosSeleccionados.length === 0 || !destino.trim() || procesando) &&
+                  ((medicamentosSeleccionados.length === 0 && !paraMultiple) ||
+                    !destino.trim() ||
+                    procesando) &&
                     styles.procesarDisabled,
                 ]}
                 onPress={procesarEntrega}
-                disabled={medicamentosSeleccionados.length === 0 || !destino.trim() || procesando}
+                disabled={
+                  (medicamentosSeleccionados.length === 0 && !paraMultiple) ||
+                  !destino.trim() ||
+                  procesando
+                }
               >
                 {procesando ? (
                   <ActivityIndicator color="white" size="small" />
@@ -1202,6 +1307,40 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     borderRadius: 4,
   },
+  multipleBadge: {
+    backgroundColor: '#7C3AED',
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 4,
+  },
+  multipleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: '#F5F3FF',
+    borderRadius: 8,
+    padding: 10,
+    marginBottom: 8,
+  },
+  cerrarMultipleButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#7C3AED',
+    paddingVertical: 8,
+    borderRadius: 8,
+    marginTop: 8,
+  },
+  cerrarMultipleText: { color: 'white', fontWeight: '700', fontSize: 13 },
+  marcarMultipleButton: {
+    borderWidth: 1,
+    borderColor: '#7C3AED',
+    paddingVertical: 8,
+    borderRadius: 8,
+    alignItems: 'center',
+    marginTop: 8,
+  },
+  marcarMultipleText: { color: '#7C3AED', fontWeight: '700', fontSize: 12 },
   autoBadgeEntregaText: { color: 'white', fontSize: 9, fontWeight: 'bold' },
   searchContainer: { backgroundColor: 'white', padding: 16 },
   searchInputContainer: {
