@@ -92,6 +92,12 @@ const resolverClave = (nombre, presentacion, stockPorClave) => {
   return candidatas[0].clave;
 };
 
+// Clave ordenable del FV (AAAA-MM-DD). Acepta "T" o espacio; sin FV va al final.
+const fvOrden = (v) => {
+  const m = (v || '').toString().match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : '9999-99-99';
+};
+
 const registrarHistory = async (idMed, user, cantidad, nombreMed) => {
   try {
     await historyCreate({
@@ -137,6 +143,30 @@ export const ejecutarAutomatismoEntregas = async (nombreUsuario) => {
     entry.total += med.cantidad || 0;
     entry.registros.push(med);
   }
+  // Dentro de cada producto, los lotes (medicamento + FV) se usan del FV más
+  // próximo al más lejano; sin FV, al final.
+  for (const info of stockPorClave.values()) {
+    info.registros.sort((a, b) => fvOrden(a.vencimiento).localeCompare(fvOrden(b.vencimiento)));
+  }
+  // Lo que queda disponible en cada lote mientras se reparte
+  const restantePorRegistro = new Map();
+  for (const info of stockPorClave.values()) {
+    for (const r of info.registros) restantePorRegistro.set(r.id, r.cantidad || 0);
+  }
+  const tomarDeLotes = (k, cantidad) => {
+    const partes = [];
+    let falta = cantidad;
+    for (const r of stockPorClave.get(k)?.registros || []) {
+      if (falta <= 0) break;
+      const disp = restantePorRegistro.get(r.id) || 0;
+      const toma = Math.min(falta, disp);
+      if (toma <= 0) continue;
+      restantePorRegistro.set(r.id, disp - toma);
+      partes.push({ registro: r, cantidad: toma });
+      falta -= toma;
+    }
+    return partes;
+  };
 
   // 3. Total pedido por clave, sumando TODOS los pedidos AUTO juntos
   const pedidoPorClave = new Map();
@@ -181,7 +211,7 @@ export const ejecutarAutomatismoEntregas = async (nombreUsuario) => {
 
   // 5. Armar una entrega por cada pedido AUTO, y de paso reunir el
   // detalle producto por producto (para el PDF del reporte)
-  const descuentosAcumulados = new Map(); // clave -> cantidad total a descontar del stock real
+  const descuentosPorRegistro = new Map(); // id del lote -> { registro, cantidad } a descontar del stock real
   const detallePorClave = new Map(); // clave -> { nombre, presentacion, stockTotal, totalPedido, asignaciones: [] }
 
   const obtenerDetalle = (k, nombre, presentacion) => {
@@ -216,23 +246,25 @@ export const ejecutarAutomatismoEntregas = async (nombreUsuario) => {
 
         if (cantidadADar <= 0) continue; // escenario A, o el redondeo lo dejó en 0
 
-        // Si el match fue por dosis (no exacto), usar la presentación REAL
-        // del inventario (específica) en la entrega, no el texto genérico
-        // del pedido - para que quien la reciba sepa exactamente qué es.
-        const stockInfoItem = stockPorClave.get(k);
-        const presentacionReal =
-          stockInfoItem?.registros?.[0]?.presentacion || item.presentacion || '';
-
-        itemsEntrega.push({
-          medicamentoId: null, // puede salir de varios lotes, no de uno solo
-          nombre: item.nombre,
-          presentacion: presentacionReal,
-          cantidad: cantidadADar,
-          ubicacion: item.ubicacion || '',
-          fechaAgregado: new Date().toISOString(),
-        });
-
-        descuentosAcumulados.set(k, (descuentosAcumulados.get(k) || 0) + cantidadADar);
+        // Un ítem de entrega por LOTE (medicamento + FV), del FV más próximo
+        // al más lejano. Se usa la presentación y ubicación REALES del
+        // lote, no el texto genérico del pedido.
+        for (const { registro, cantidad } of tomarDeLotes(k, cantidadADar)) {
+          itemsEntrega.push({
+            medicamentoId: registro.id,
+            nombre: registro.nombre || item.nombre,
+            presentacion: registro.presentacion || item.presentacion || '',
+            cantidad,
+            ubicacion: registro.ubicacion || item.ubicacion || '',
+            vencimiento: registro.vencimiento,
+            fechaAgregado: new Date().toISOString(),
+          });
+          const previo = descuentosPorRegistro.get(registro.id);
+          descuentosPorRegistro.set(registro.id, {
+            registro,
+            cantidad: (previo?.cantidad || 0) + cantidad,
+          });
+        }
       }
 
       const entregaCreada = await entregaCreate({
@@ -277,22 +309,24 @@ export const ejecutarAutomatismoEntregas = async (nombreUsuario) => {
     }
   }
 
-  // 6. Descontar el stock real, una vez por clave (sumado de todos los
-  // pedidos), repartiendo el descuento entre los lotes reales en el
-  // orden en que vinieron (lote por lote hasta completar lo necesario)
-  for (const [k, cantidadADescontar] of descuentosAcumulados.entries()) {
-    const stockInfo = stockPorClave.get(k);
-    if (!stockInfo) continue;
-    let restante = cantidadADescontar;
-    for (const registro of stockInfo.registros) {
-      if (restante <= 0) break;
-      const aDescontar = Math.min(restante, registro.cantidad);
-      if (aDescontar <= 0) continue;
-      const nuevaCantidad = registro.cantidad - aDescontar;
-      await medicamentoUpdate(registro.id, { cantidad: nuevaCantidad });
-      await registrarHistory(registro.id, nombreUsuario || 'Automatismo', aDescontar, registro.nombre);
-      restante -= aDescontar;
-    }
+  // 6. Descontar el stock real, una vez por lote (medicamento + FV), con
+  // lo que realmente se asignó a ese lote en las entregas.
+  for (const { registro, cantidad } of descuentosPorRegistro.values()) {
+    const nuevaCantidad = Math.max(0, (registro.cantidad || 0) - cantidad);
+    await medicamentoUpdate(registro.id, {
+      cantidad: nuevaCantidad,
+      editadoPor: nombreUsuario || 'Automatismo',
+    });
+    await registrarHistory(registro.id, nombreUsuario || 'Automatismo', cantidad, registro.nombre);
+  }
+
+  // Detalle por lote para el reporte: de qué FV salió cada cosa
+  for (const [k, det] of detallePorClave.entries()) {
+    det.lotes = (stockPorClave.get(k)?.registros || []).map((r) => ({
+      vencimiento: r.vencimiento,
+      stock: r.cantidad || 0,
+      entregado: descuentosPorRegistro.get(r.id)?.cantidad || 0,
+    }));
   }
 
   resumen.detallePorProducto = Array.from(detallePorClave.values()).sort((a, b) =>

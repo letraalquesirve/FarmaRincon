@@ -274,6 +274,16 @@ export default function EntregasScreen({ user }) {
               ${prod.nombre}${prod.presentacion ? ` (${prod.presentacion})` : ''}
             </h3>
             <p>Stock disponible: <strong>${prod.stockTotal}</strong> &nbsp;|&nbsp; Total pedido: <strong>${prod.totalPedido}</strong></p>
+            ${
+              (prod.lotes || []).length > 0
+                ? `<p style="font-size:12px;margin:4px 0;">Por FV: ${prod.lotes
+                    .map(
+                      (l) =>
+                        `<strong>${formatFV(l.vencimiento) || 'sin FV'}</strong> (stock ${l.stock}, entregado ${l.entregado})`
+                    )
+                    .join(' &nbsp;·&nbsp; ')}</p>`
+                : ''
+            }
             <table style="width:100%;border-collapse:collapse;">
               <thead>
                 <tr>
