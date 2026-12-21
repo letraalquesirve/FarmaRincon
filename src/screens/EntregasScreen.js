@@ -36,6 +36,7 @@ import * as Sharing from 'expo-sharing';
 import { useFocusEffect, useRoute, useNavigation } from '@react-navigation/native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { sendLocalNotification } from '../services/NotificationService';
+import { formatFV, getDaysUntilExpiry } from '../utils/dateUtils';
 import { notificarSeguimientoEntrega } from '../services/AdminNotificationService';
 import { ejecutarAutomatismoEntregas } from '../services/AutoEntregaService';
 import {
@@ -50,6 +51,15 @@ import {
   pedidoGetOne,
   pedidoUpdate,
 } from '../services/LocalDataService';
+
+// Color del FV: rojo vencido, naranja a 30 días o menos, normal en otro caso.
+const colorFV = (vencimiento) => {
+  const dias = getDaysUntilExpiry(vencimiento);
+  if (dias === null || dias === undefined || isNaN(dias)) return null;
+  if (dias < 0) return { color: '#DC2626' };
+  if (dias <= 30) return { color: '#EA580C' };
+  return null;
+};
 
 export default function EntregasScreen({ user }) {
   const navigation = useNavigation();
@@ -123,9 +133,12 @@ export default function EntregasScreen({ user }) {
       const entregasOrdenadas = [...todasEntregas].sort(
         (a, b) => new Date(b.fechaCreacion || 0) - new Date(a.fechaCreacion || 0)
       );
-      const medicamentosOrdenados = [...medicamentosActivos].sort((a, b) =>
-        (a.nombre || '').localeCompare(b.nombre || '')
-      );
+      // Nombre y, dentro del mismo nombre, el FV más próximo primero (sin FV al final).
+      const claveFV = (m) => formatFV(m.vencimiento).split('/').reverse().join('') || '99999999';
+      const medicamentosOrdenados = [...medicamentosActivos].sort((a, b) => {
+        const porNombre = (a.nombre || '').localeCompare(b.nombre || '');
+        return porNombre !== 0 ? porNombre : claveFV(a).localeCompare(claveFV(b));
+      });
       setEntregas(entregasOrdenadas);
       setMedicamentos(medicamentosOrdenados);
     } catch (error) {
@@ -352,6 +365,7 @@ export default function EntregasScreen({ user }) {
             <tr>
               <td style="padding:6px 8px;border:1px solid #ddd;">${it.nombre || ''}</td>
               <td style="padding:6px 8px;border:1px solid #ddd;">${it.presentacion || ''}</td>
+              <td style="padding:6px 8px;border:1px solid #ddd;text-align:center;">${formatFV(it.vencimiento) || 'sin FV'}</td>
               <td style="padding:6px 8px;border:1px solid #ddd;text-align:center;">${it.cantidad || ''}</td>
               <td style="padding:6px 8px;border:1px solid #ddd;">${it.ubicacion || ''}</td>
             </tr>`
@@ -391,6 +405,7 @@ export default function EntregasScreen({ user }) {
               <tr>
                 <th style="text-align:left;padding:6px 8px;background:#FFEDD5;">Nombre</th>
                 <th style="text-align:left;padding:6px 8px;background:#FFEDD5;">Presentación</th>
+                <th style="text-align:center;padding:6px 8px;background:#FFEDD5;">FV</th>
                 <th style="text-align:center;padding:6px 8px;background:#FFEDD5;">Cantidad</th>
                 <th style="text-align:left;padding:6px 8px;background:#FFEDD5;">Ubicación</th>
               </tr>
@@ -863,6 +878,7 @@ export default function EntregasScreen({ user }) {
                           <Pill size={12} color="#7C3AED" />
                           <Text style={styles.itemNameSmall}>
                             {item.nombre} x{item.cantidad}
+                            {` · FV: ${formatFV(item.vencimiento) || 'sin FV'}`}
                             {item.ubicacion ? ` 📍 ${item.ubicacion}` : ''}
                           </Text>
                         </View>
@@ -976,7 +992,9 @@ export default function EntregasScreen({ user }) {
                   <View key={med.id} style={styles.selectedMedItem}>
                     <View style={styles.selectedMedInfo}>
                       <Text style={styles.selectedMedName}>{med.nombre}</Text>
-                      <Text style={styles.selectedMedPresentation}>{med.presentacion}</Text>
+                      <Text style={styles.selectedMedPresentation}>
+                        {med.presentacion} · FV: {formatFV(med.vencimiento) || 'sin FV'}
+                      </Text>
                       {med.ubicacion && (
                         <Text style={styles.selectedMedUbicacion}>📍 {med.ubicacion}</Text>
                       )}
@@ -1059,6 +1077,9 @@ export default function EntregasScreen({ user }) {
                   <Text style={styles.medicamentoPresentacionSeleccion} numberOfLines={1}>
                     {item.presentacion}
                   </Text>
+                  <Text style={[styles.medicamentoFVSeleccion, colorFV(item.vencimiento)]}>
+                    FV: {formatFV(item.vencimiento) || 'sin FV'}
+                  </Text>
                   <Text style={styles.medicamentoStockSeleccion}>Stock: {item.cantidad} uds</Text>
                   {item.ubicacion && (
                     <Text style={styles.medicamentoUbicacionSeleccion} numberOfLines={1}>
@@ -1104,6 +1125,9 @@ export default function EntregasScreen({ user }) {
                   <View style={{ flex: 1 }}>
                     <Text style={styles.seleccionPreviewName}>
                       {item.nombre} x{item.cantidad}
+                    </Text>
+                    <Text style={styles.seleccionPreviewUbicacion}>
+                      {item.presentacion} · FV: {formatFV(item.vencimiento) || 'sin FV'}
                     </Text>
                     {item.ubicacion && (
                       <Text style={styles.seleccionPreviewUbicacion}>📍 {item.ubicacion}</Text>
@@ -1358,6 +1382,7 @@ const styles = StyleSheet.create({
     color: '#1F2937',
     marginBottom: 2,
   },
+  medicamentoFVSeleccion: { fontSize: 11, fontWeight: '700', color: '#374151', marginBottom: 2 },
   medicamentoPresentacionSeleccion: { fontSize: 11, color: '#6B7280', marginBottom: 2 },
   medicamentoStockSeleccion: { fontSize: 11, color: '#10B981', marginBottom: 2 },
   medicamentoUbicacionSeleccion: { fontSize: 10, color: '#6B7280' },

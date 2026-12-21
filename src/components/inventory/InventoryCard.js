@@ -2,7 +2,7 @@
 import React from 'react';
 import { View, Text, TouchableOpacity, StyleSheet } from 'react-native';
 import { Pill, MapPin } from 'lucide-react-native';
-import { getExpiryStatus, getDaysUntilExpiry, formatDate } from '../../utils/dateUtils';
+import { getExpiryStatus, getDaysUntilExpiry, formatDate, formatFV } from '../../utils/dateUtils';
 
 const getStatusBorderColor = (fecha, activo) => {
   if (!activo) return '#9CA3AF';
@@ -45,8 +45,11 @@ const InventoryCardBase = ({ med, onPress }) => {
 
       <View style={styles.cardRow}>
         <Text style={styles.categoriaText}>{med.categoria || 'Sin categoría'}</Text>
-        <View style={[styles.statusBadge, { backgroundColor: borderColor + '20' }]}>
-          <Text style={[styles.statusText, { color: borderColor }]}>{statusText}</Text>
+        <View style={styles.fvYEstado}>
+          <Text style={styles.fvText}>FV: {formatFV(med.vencimiento) || 'sin FV'}</Text>
+          <View style={[styles.statusBadge, { backgroundColor: borderColor + '20' }]}>
+            <Text style={[styles.statusText, { color: borderColor }]}>{statusText}</Text>
+          </View>
         </View>
       </View>
 
@@ -66,6 +69,8 @@ const InventoryCardBase = ({ med, onPress }) => {
 export const InventoryCard = React.memo(InventoryCardBase);
 
 const styles = StyleSheet.create({
+  fvYEstado: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  fvText: { fontSize: 9, fontWeight: '700', color: '#374151' },
   card: {
     backgroundColor: 'white',
     marginBottom: 6,

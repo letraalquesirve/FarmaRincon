@@ -24,6 +24,7 @@ import {
   Copy,
   Trash,
   Pill,
+  Truck,
 } from 'lucide-react-native';
 import { useFocusEffect, useRoute } from '@react-navigation/native';
 import * as Print from 'expo-print';
@@ -49,6 +50,7 @@ import { ImageZoomModal } from '../components/inventory/ImageZoomModal';
 import { EditMedicationModal } from '../components/inventory/EditMedicationModal';
 import { DuplicateMedicationModal } from '../components/inventory/DuplicateMedicationModal';
 import { ReactivateMedicationModal } from '../components/inventory/ReactivateMedicationModal';
+import { EntregaMultipleModal } from '../components/inventory/EntregaMultipleModal';
 import { LoadingButton } from '../components/common/LoadingButton';
 
 // Utils
@@ -107,6 +109,7 @@ export default function InventoryScreen({ user }) {
   const [editModalVisible, setEditModalVisible] = useState(false);
   const [duplicateModalVisible, setDuplicateModalVisible] = useState(false);
   const [reactivarModalVisible, setReactivarModalVisible] = useState(false);
+  const [entregaMultipleVisible, setEntregaMultipleVisible] = useState(false);
   const [imageModalVisible, setImageModalVisible] = useState(false);
   const [selectedImage, setSelectedImage] = useState(null);
   const [selectedMedName, setSelectedMedName] = useState('');
@@ -848,6 +851,16 @@ export default function InventoryScreen({ user }) {
                 </TouchableOpacity>
               )}
 
+              {!modoInactivos && selectedMed?.activo !== false && Number(selectedMed?.cantidad) > 0 && (
+                <TouchableOpacity
+                  style={styles.entregaMultiButton}
+                  onPress={() => setEntregaMultipleVisible(true)}
+                >
+                  <Truck color="white" size={16} />
+                  <Text style={styles.entregaMultiButtonText}>Entrega múltiple</Text>
+                </TouchableOpacity>
+              )}
+
               <View style={styles.detailButtons}>
                 {!modoInactivos && selectedMed?.activo !== false && (
                   <>
@@ -933,6 +946,18 @@ export default function InventoryScreen({ user }) {
         tomarFoto={tomarFoto}
       />
 
+      <EntregaMultipleModal
+        visible={entregaMultipleVisible}
+        medicamento={selectedMed}
+        userName={getUserName()}
+        onClose={() => setEntregaMultipleVisible(false)}
+        onDone={async () => {
+          setEntregaMultipleVisible(false);
+          setDetailModalVisible(false);
+          if (haBuscado) await ejecutarBusqueda(searchInputValue, filter);
+        }}
+      />
+
       <ImageZoomModal
         visible={imageModalVisible}
         imageBase64={selectedImage}
@@ -1008,6 +1033,17 @@ const styles = StyleSheet.create({
   },
   imagePreviewText: { color: '#7C3AED', marginLeft: 8, fontSize: 13 },
   detailButtons: { flexDirection: 'row', justifyContent: 'space-between', gap: 10, marginTop: 10 },
+  entregaMultiButton: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    backgroundColor: '#7C3AED',
+    paddingVertical: 10,
+    borderRadius: 8,
+    marginTop: 12,
+  },
+  entregaMultiButtonText: { color: 'white', fontWeight: '700', fontSize: 13 },
   editDetailButton: {
     flex: 1,
     flexDirection: 'row',

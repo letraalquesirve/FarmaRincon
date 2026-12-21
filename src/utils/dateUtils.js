@@ -103,3 +103,11 @@ export const getDateBoundaries = () => {
 
   return { hoyStr, dentro30DiasStr };
 };
+
+// FV como dd/mm/aaaa a partir de "AAAA-MM-DD", "AAAA-MM-DDT..." o "AAAA-MM-DD hh:mm...".
+// No usa Date (los textos con espacio fallan en algunos motores). Devuelve ''
+// si no hay fecha, para que quien llame decida qué mostrar.
+export const formatFV = (vencimiento) => {
+  const m = (vencimiento || '').toString().trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[3]}/${m[2]}/${m[1]}` : '';
+};

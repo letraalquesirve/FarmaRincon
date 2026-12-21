@@ -35,6 +35,7 @@ import {
 } from '../services/LocalDataService';
 import { useFocusEffect } from '@react-navigation/native';
 import * as Print from 'expo-print';
+import { formatFV } from '../utils/dateUtils';
 import * as Sharing from 'expo-sharing';
 
 const escapeHtml = (text) => {
@@ -126,7 +127,10 @@ export default function HistoryScreen() {
         const nombre = result.nombre || 'Desconocido';
         const presentacion = result.presentacion || '';
         //const descriptorCompleto = presentacion ? `${nombre} (${presentacion})` : nombre;
-        const descriptorCompleto = presentacion ? `${nombre} ( ${presentacion})` : nombre;
+        const descriptorBase = presentacion ? `${nombre} ( ${presentacion})` : nombre;
+        // El ítem real es medicamento + FV: se muestra siempre el FV del registro.
+        const fv = formatFV(result.vencimiento);
+        const descriptorCompleto = `${descriptorBase} · FV: ${fv || 'sin FV'}`;
         const medicamentoInfo = {
           descriptor: descriptorCompleto,
           presentacion: presentacion,
@@ -678,7 +682,7 @@ export default function HistoryScreen() {
               <View style={styles.cardRowCompact}>
                 <View style={styles.medicamentoContainerCompact}>
                   <Pill color="#7C3AED" size={10} />
-                  <Text style={styles.medicamentoTextCompact} numberOfLines={1}>
+                  <Text style={styles.medicamentoTextCompact} numberOfLines={2}>
                     {item.descriptor || item.id_med || 'N/A'}
                   </Text>
                 </View>
